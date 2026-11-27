@@ -73,7 +73,7 @@ class Codex:
             for name in names:
                 entry = self.traits[name]
                 if entry["discovered"]:
-                    rendered.append("%s（%s）" % (name, _rule_short(self.season, locus)))
+                    rendered.append("%s（%s）" % (name, self.season.rule_description(locus)))
                 else:
                     rendered.append("???")
             lines.append("%s：%s" % (LOCI[locus]["name"], " / ".join(rendered)))
@@ -85,9 +85,10 @@ class Codex:
         lines.append(" / ".join(species_rendered))
         lines.append("")
         lines.append("—— 传说「雾岛之主」——")
-        lines.append("培育出一只同时拥有以下 3 个性状的雾兽：")
+        lines.append("得到一只同时拥有以下 3 个性状的雾兽：")
         for item in self.legendary_revealed():
             lines.append("  · %s" % item)
+        lines.append("买到、抓到、孵出来的三项齐全也算揭开「雾岛之主」，不只亲手繁殖才算。")
         return "\n".join(lines)
 
     def to_dict(self):
@@ -113,15 +114,3 @@ class Codex:
         obj.species = dict(data["species"])
         obj.legendary = list(season.legendary)
         return obj
-
-
-def _rule_short(season, locus):
-    info = season.locus_rules[locus]
-    rule = info["rule"]
-    if rule == "dominant":
-        return "显性"
-    if rule == "recessive":
-        return "隐性"
-    if rule == "incomplete":
-        return "不完全显性"
-    return "上位"

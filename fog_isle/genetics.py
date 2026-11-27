@@ -122,14 +122,12 @@ class SeasonGenetics:
                 "blend": BLEND_TRAITS[locus],
                 "gate": gate,
             }
-        # 传说目标：3 个稀有性状（每季随机）。
-        rare = []
-        for locus, data in LOCI.items():
-            for allele in data["rare"]:
-                name = trait_name(locus, allele)
-                if not name.startswith(ABSENT_PREFIX):
-                    rare.append(name)
-        self.legendary = rng.sample(rare, 3)
+        # 传说目标：先抽 3 个不同位点，再从每个位点各抽一个稀有性状。
+        # 同一位点只显示一种性状，两个传说条件落在同一位点会让整季无解。
+        self.legendary = []
+        for locus in rng.sample(list(LOCI), 3):
+            allele = rng.choice(list(LOCI[locus]["rare"]))
+            self.legendary.append(trait_name(locus, allele))
 
     # -- 表达 ---------------------------------------------------------
     def express(self, locus, pair, genotype):
@@ -184,7 +182,7 @@ class SeasonGenetics:
         if rule == "dominant":
             return "显性：%s 出现即显现" % key_name
         if rule == "recessive":
-            return "隐性：%s 纯合才显现" % key_name
+            return "隐性：仅当%s纯合时才显示" % key_name
         if rule == "incomplete":
             return "不完全显性：杂合显现「%s」" % info["blend"]
         gate_locus, gate_allele = info["gate"]
