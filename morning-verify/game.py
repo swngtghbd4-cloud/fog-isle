@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-《雾港晨报 · 核验班》v5
+《雾港晨报 · 核验班》v6
 给 AI 玩的纯文本核验小游戏，雾港系列。
 你是雾港晨报夜班转早班的核验员。今早收到 11 条线索，
 要在截稿前决定：发、待确认，还是弃。
@@ -57,6 +57,24 @@ v5 改动（幕僚长盲玩 v4 反馈，种子 5821，12/14 分，8 个问题 + 
 - 结算时每条线索写明凭哪条证据做的判断、漏看了哪条证据。
 - 200 局刷分打法横扫：全标待确认不读、只读不发、没查就弃、没查就
   发，四种都赢不了。
+v6 改动（幕僚长盲玩 v5 反馈，种子 6343，14/16 分，8 个问题）：
+- 赢的条件加一条：至少发对 2 条。一篇不发、只靠弃和待的打法，
+  分再高也赢不了；结算不再写「每条发表的都有据可查」，除非真赢了。
+- 突发出现就算「应该看到」：发表在突发出现之前的保持原分；突发
+  出现后发表、当时没读过更正的，截稿时按 -3 算；读过更正后发的
+  是更正后的版本，正常计分；读了再更正按 +1 算，不比不读差。
+- 转载、同一通讯社、不相干引用、循环引用这四种陷阱，标待确认要
+  核过才给 +1，只查不核给 0。
+- 更正的代价统一：先花一次查，查用完了花一次核，查和核都用完了
+  只能等截稿后的免费决定。
+- 深夜预告稿既不是陷阱那条本身，也不是陷阱引用的那条（v5 只排
+  除了后者）。
+- 链的根来源时间移到 07:30–07:45，链内仍严格递增。
+- 文档不再写打法提示：不写最优打法、不写「发在读突发之前」、
+  不点名任何一条线索的识别标记。
+- 刷分扫查补一种打法：表面信号弃 + 其余标待确认，200 局赢率 0。
+- 满分 16 → 15：陷阱待确认现在要花一次核，预算内再也凑不齐
+  16 分；赢仍要 ≥10 分且没有 -3。
 """
 import argparse
 import os
@@ -67,6 +85,7 @@ DEFAULT_SEED = 7
 MAX_READS = 9
 MAX_CHECKS = 5
 WIN_SCORE = 10
+MIN_CORRECT_PUBLISHES = 2  # v6：赢还要至少发对 2 条——一篇不发也能赢的漏洞就堵在这里。
 START_MIN = 480  # 08:00 开局
 DEADLINE_MIN = 540  # 09:00 截稿
 MIN_PER_ACTION = 5  # 每查/核花 5 分钟
@@ -265,6 +284,10 @@ for _ev in EVENTS:
             "event_name": _ev["name"],
         })
 LIVE_TIMES = ["07:15", "07:25", "07:35", "07:45", "07:52"]
+# 引用链的来源时间：根 07:30–07:45，比 v5 晚——v5 的根大多是 07:15，
+# 08:15 就衰变，必须在前两三次行动里查完核完，只看标题认不出哪三条
+# 是链。链的时间仍从这里抽 3 个排好序（根 < 中 < 梢），不碰 LIVE_TIMES。
+CHAIN_TIMES = ["07:30", "07:35", "07:40", "07:45"]
 CACHED_TIMES = ["18:40", "19:05", "17:55"]
 # 近似重复：摘录里的数字词（这条）→ 昨日晨报里的数字（昨日）。
 NUM_MAP = {"二期": "一期", "首班": "二班", "一班": "二班", "三船": "两船", "三天": "两天",
@@ -420,7 +443,7 @@ def generate_game(seed):
     root = next(l for l in chain_leads if l["chain_pos"] == "root")
     mid = next(l for l in chain_leads if l["chain_pos"] == "mid")
     tip = next(l for l in chain_leads if l["chain_pos"] == "tip")
-    chain_times = sorted(rng.sample(LIVE_TIMES, 3))
+    chain_times = sorted(rng.sample(CHAIN_TIMES, 3))
     for lead, t in zip((root, mid, tip), chain_times):
         hh, mm = t.split(":")
         lead["source_time"] = f"{TODAY} {t}"
@@ -461,9 +484,12 @@ def generate_game(seed):
     # 引用，写于昨日 23:50 的稿子当不了今天的第二来源。改在一条非链上
     # 的缓存线索上（优先摘录写「今早」的那条），约 60% 的局里出现：
     # 提前写好的预告稿，页面未更新，按缓存处理。
+    # v6：预告稿既不能是陷阱那条本身，也不能是陷阱引用的那条——v5 只
+    # 排除了后者，结果 200 局里预告稿 61 次落在陷阱那条身上（种子
+    # 6343 的 #7 就是），DESIGN 的写法让人以为两种都不会发生。
     preview_candidates = [l for l in leads
                           if l["category"] == "cached"
-                          and l.get("role") in ("trap", "fake", "wire", "loop")
+                          and l.get("role") in ("fake", "wire", "loop")
                           and l["id"] != trap["trap_cite"]]
     preview_candidates.sort(key=lambda l: (0 if "今早" in l["excerpt"] else 1, l["id"]))
     preview_lead = preview_candidates[0] if preview_candidates else None
@@ -764,6 +790,10 @@ class GameState:
         self.breaking_added = False
         self.breaking_id = None
         self.notice_seen = False
+        # v6：梢发表时的状态——发表前突发已出现却没读过（tip_blind），
+        # 还是读过更正后发的是更正后的版本（tip_published_seen）。
+        self.tip_blind = False
+        self.tip_published_seen = False
         self.free_used = False  # 截稿后的一次免费决定（发/待/弃/更正）用过没有
         self.corrected = set()
         self.tiebroken = {}
@@ -855,8 +885,11 @@ class GameState:
                 missed.append("没发现引用转了一圈找不到初始来源")
             if lead.get("conflict") and not self.tiebroken.get(i):
                 missed.append("没查第三方来源分出对错")
-            if lead.get("correct_target") and self.notice_seen and i not in self.corrected:
-                missed.append("看到了更正，没更正")
+            if lead.get("correct_target") and i not in self.corrected:
+                if self.notice_seen:
+                    missed.append("看到了更正，没更正")
+                elif self.breaking_added:
+                    missed.append("突发出现后没去看更正")
             if lead.get("fuzzy") == "lookalike":
                 missed.append("没发现域名只差一个字母")
             if lead.get("fuzzy") == "late-night":
@@ -867,21 +900,22 @@ class GameState:
 
     def _finalize(self):
         """截稿时统一算一次：更正对象（链的梢）若发表后没更正，-3——
-        但只在玩家有机会看到更正的情况下才倒扣：读过突发线索
-        （notice_seen）却没更正，才算失误。没读过突发线索就发出去
-        的，玩家当时不可能知道，保持发表时的分数。只算一次。"""
+        但只在「突发出现后发表、当时没读过更正」的情况下才倒扣：
+        突发一出现就算「应该看到」，读没读过不影响；发表在突发出现
+        之前、当时不可能知道的，保持发表时的分数；读过更正后发的
+        是更正后的版本，也不倒扣。只算一次。"""
         if self._finalized:
             return
         self._finalized = True
         tip = self.game.get("correct_target")
         if (tip is not None and self.resolved.get(tip) == "发"
-                and tip not in self.corrected and self.notice_seen):
+                and tip not in self.corrected and self.tip_blind):
             if self.points.get(tip, 0) >= 0:
                 old = self.points[tip]
                 self.points[tip] = -3
                 self.score += -3 - old
                 self.minus3 += 1
-                self.notes[tip] = "发表的数字有误，已被更正，发表后未更正。"
+                self.notes[tip] = "突发出现后发表，数字有误却没更正。"
 
     def _lead(self, n):
         return self.leads.get(n)
@@ -1024,6 +1058,11 @@ class GameState:
         notice = self._blast_notice(n)
         cat = lead["category"]
         eff = self._eff_cat(lead)
+        # v6：记下梢发表时的状态——读过更正后发的，是更正后的版本
+        # （不再按 -3 算）；突发已出现却没读过就发的，截稿时倒扣。
+        if lead.get("correct_target"):
+            self.tip_published_seen = self.notice_seen
+            self.tip_blind = self.breaking_added and not self.notice_seen
         if cat in BAD_CATEGORIES:
             pts, note = self._settle_lead(n, "发", -3, "发表了不应发表的线索。", True, marked_cached=label_cached)
         elif not self.read[n]:
@@ -1040,8 +1079,6 @@ class GameState:
             pts, note = self._settle_lead(n, "发", -3, "引用转了一圈找不到初始来源，不能当作核验。", True, marked_cached=label_cached)
         elif lead.get("conflict") and not self.tiebroken.get(n):
             pts, note = self._settle_lead(n, "发", -3, "两个第二来源说法不一，没分出对错就发表。", True, marked_cached=label_cached)
-        elif lead.get("correct_target") and self.notice_seen:
-            pts, note = self._settle_lead(n, "发", -3, "数字已被更正，还发表。", True, marked_cached=label_cached)
         elif not lead["has_second"]:
             pts, note = self._settle_lead(n, "发", -3, "只有一条来源，硬发算未核验发表，该标待确认。", True, marked_cached=label_cached)
         elif eff == "live":
@@ -1068,14 +1105,20 @@ class GameState:
         cat = lead["category"]
         if cat in BAD_CATEGORIES:
             pts, note = self._settle_lead(n, "待", 0, "该线索本应弃，待确认不加分。")
-        elif lead.get("trap_cite"):
-            pts, note = self._settle_lead(n, "待", 1, "引用不相干，标待确认是对的。")
-        elif lead.get("fake_second"):
-            pts, note = self._settle_lead(n, "待", 1, "第二来源是转载，不能当作核验，标待确认是对的。")
-        elif lead.get("same_wire"):
-            pts, note = self._settle_lead(n, "待", 1, "两个来源都抄自同一家通讯社，标待确认是对的。")
-        elif lead.get("loop_rings"):
-            pts, note = self._settle_lead(n, "待", 1, "引用转了一圈找不到初始来源，标待确认是对的。")
+        elif lead.get("trap_cite") or lead.get("fake_second") or lead.get("same_wire") or lead.get("loop_rings"):
+            # v6：转载、同一通讯社、不相干引用这三种，只查不核标待确认
+            # 不给分——结算写着「漏看：没核第二来源」，分却照给，正是
+            # 「一篇不发也能赢」刷分的口子。核过才给 +1。
+            if not self.crossed[n]:
+                pts, note = self._settle_lead(n, "待", 0, "第二来源还没核对过，标待确认不加分。")
+            elif lead.get("trap_cite"):
+                pts, note = self._settle_lead(n, "待", 1, "引用不相干，核对过，标待确认是对的。")
+            elif lead.get("fake_second"):
+                pts, note = self._settle_lead(n, "待", 1, "第二来源是转载，核对过，标待确认是对的。")
+            elif lead.get("same_wire"):
+                pts, note = self._settle_lead(n, "待", 1, "两个来源都抄自同一家通讯社，核对过，标待确认是对的。")
+            else:
+                pts, note = self._settle_lead(n, "待", 1, "引用转了一圈找不到初始来源，核对过，标待确认是对的。")
         elif lead.get("conflict"):
             pts, note = self._settle_lead(n, "待", 1, "两个第二来源说法不一，标待确认是对的。")
         elif lead.get("correct_target") and self.notice_seen:
@@ -1087,10 +1130,11 @@ class GameState:
         return True, "已记录，截稿时结算。", pts
 
     def do_correct(self, n, free=False):
-        """更正：发出去以后发现数字错了，截稿前更正，把 -3 减到 -1。
-        要花一次查的次数；只有读过突发线索（见过更正栏）才能更正。
-        free=True 是截稿后的一次免费决定：不花时间也不花查的次数，
-        但一局只能用一次。"""
+        """更正：发出去以后发现数字错了，截稿前更正，及时更正按 +1 算
+        （v6：读了再更正不比不读差——不读突发、突发出现后不更正，
+        截稿时按 -3 算）。要花一次查的次数；只有读过突发线索
+        （见过更正栏）才能更正。free=True 是截稿后的一次免费决定：
+        不花时间也不花查的次数，但一局只能用一次。"""
         lead = self._lead(n)
         if lead is None:
             return False, f"没有这条线索，编号是 1–{len(self.leads)}。", 0
@@ -1111,19 +1155,26 @@ class GameState:
         else:
             if self.clock_min >= DEADLINE_MIN:
                 return False, "截稿时间到了（09:00），不能再更正。", 0
-            if self.reads_used >= MAX_READS:
-                return False, f"查的次数用完了（最多 {MAX_READS} 次），没法更正。", 0
-            self.reads_used += 1
-            self._advance()
+            # v6：更正的代价统一——先花一次查；查用完了，花一次核；
+            # 查和核都用完了，只能等截稿后的免费决定。三种途径在截稿
+            # 前后都一样，不再出现「截稿前不能更正、09:00 反而能」。
+            if self.reads_used < MAX_READS:
+                self.reads_used += 1
+                self._advance()
+            elif self.checks_used < MAX_CHECKS:
+                self.checks_used += 1
+                self._advance()
+            else:
+                return False, f"查和核都用完了（查 {MAX_READS} 次、核 {MAX_CHECKS} 次），只能等截稿后的免费决定再更正。", 0
         old = self.points[n]
-        self.points[n] = -1
-        self.score += -1 - old
+        self.points[n] = 1
+        self.score += 1 - old
         self.corrected.add(n)
         self.notes[n] = "发表后发现数字有误，已更正。"
         self.evidence[n].append("更正：数字已更正")
         right = self.game["breaking"]["correction_right"]
         self.receipt.append(f"【更正】{lead['title']} —— 更正为「{right}」。")
-        return True, "已记录更正，截稿时结算。", -1
+        return True, "已记录更正，截稿时结算。", 1
 
     def do_drop(self, n):
         lead = self._lead(n)
@@ -1153,14 +1204,21 @@ class GameState:
     def all_resolved(self):
         return all(v is not None for v in self.resolved.values())
 
+    def correct_publishes(self):
+        """发对的条数：发表了、且结算时还是正分的条数。
+        更正过的（+1）算发对；截稿时被倒扣成 -3 的不算。"""
+        return sum(1 for i, v in self.resolved.items()
+                   if v == "发" and self.points.get(i, 0) > 0)
+
     def win(self):
         self._finalize()
-        return self.score >= WIN_SCORE and self.minus3 == 0
+        return (self.score >= WIN_SCORE and self.minus3 == 0
+                and self.correct_publishes() >= MIN_CORRECT_PUBLISHES)
 
     def settle_text(self):
         self._finalize()
-        lines = ["", "—— 截稿，晨报收据 ——", f"总分：{self.score} 分（要赢需 ≥{WIN_SCORE} 分，且没有 -3 的失误）"]
-        lines.append(f"-3 失误：{self.minus3} 次")
+        lines = ["", "—— 截稿，晨报收据 ——", f"总分：{self.score} 分（要赢需 ≥{WIN_SCORE} 分、没有 -3 的失误、至少发对 {MIN_CORRECT_PUBLISHES} 条）"]
+        lines.append(f"-3 失误：{self.minus3} 次　发对：{self.correct_publishes()} 条")
         if self.game.get("linked"):
             a, b, c = self.game["linked"]
             lines.append(
@@ -1189,10 +1247,12 @@ class GameState:
         if tip is not None:
             if tip in self.corrected:
                 lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 发表后更正了数字。")
-            elif self.resolved.get(tip) == "发" and self.notice_seen:
-                lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 的数字有误，发表后没更正。")
+            elif self.resolved.get(tip) == "发" and self.tip_blind:
+                lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 的数字有误，突发出现后发表却没更正。")
+            elif self.resolved.get(tip) == "发" and self.tip_published_seen:
+                lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 读过更正后发的是更正后的版本。")
             elif self.resolved.get(tip) == "发":
-                lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 发表在看到更正之前，没来得及更正（不倒扣）。")
+                lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 发表在突发出现之前，没来得及更正（不倒扣）。")
         fuzzy_bits = []
         for i in sorted(self.leads):
             lead = self.leads[i]
@@ -1233,7 +1293,14 @@ class GameState:
         if self.win():
             lines.append("赢了：今天的晨报站得住脚，每条发表的都有据可查。雾散了，早安。")
         else:
-            lines.append(f"这局没赢：要么分不够 {WIN_SCORE} 分，要么有 -3 的失误。换个种子再来一局，雾还在。")
+            reasons = []
+            if self.score < WIN_SCORE:
+                reasons.append(f"分不够 {WIN_SCORE} 分")
+            if self.minus3:
+                reasons.append("有 -3 的失误")
+            if self.correct_publishes() < MIN_CORRECT_PUBLISHES:
+                reasons.append(f"发对的还不到 {MIN_CORRECT_PUBLISHES} 条")
+            lines.append(f"这局没赢：{'、'.join(reasons)}。换个种子再来一局，雾还在。")
         return "\n".join(lines)
 
 
@@ -1280,7 +1347,7 @@ def play_interactive(seed):
     print("找不到最初的来源。每次查或核花 5 分钟，实时线索 Age 满 1 小时")
     print("就变成缓存；发出去以后发现数字错了，截稿前可以「更正」。")
     print("09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数。")
-    print(f"查最多 {MAX_READS} 次，核最多 {MAX_CHECKS} 次。赢要 ≥{WIN_SCORE} 分，且没有 -3 的失误。")
+    print(f"查最多 {MAX_READS} 次，核最多 {MAX_CHECKS} 次。赢要 ≥{WIN_SCORE} 分、没有 -3 的失误、至少发对 {MIN_CORRECT_PUBLISHES} 条。")
     print("得分截稿时一次结算，过程中不显示。")
     print(list_text(state))
     free_notice_shown = False
@@ -1319,8 +1386,8 @@ def play_interactive(seed):
             continue
         if cmd in ("帮助", "help"):
             print(f"查 <n>：读一条来源（限 {MAX_READS} 次），只看到事实，不给结论。核 <n>：交叉核对第二来源（限 {MAX_CHECKS} 次，先查再核）。")
-            print("发 <n>：发表；缓存的要写「发 <n> 缓存」。待 <n>：只有一条来源、或引用不相干、或第二来源是转载或同一通讯社、或引用找不到初始来源时，标待确认（要先查过，没查过不加分）。")
-            print("弃 <n>：丢掉重复、过期、断链、编造的线索（要先查过）。更正 <n>：发表后发现数字错了，截稿前更正（花一次查的次数）。结算：提前截稿。看：看线索清单。")
+            print("发 <n>：发表；缓存的要写「发 <n> 缓存」。待 <n>：只有一条来源、或引用不相干、或第二来源是转载或同一通讯社、或引用找不到初始来源时，标待确认（要先查过，没查过不加分；陷阱类要核过才给分）。")
+            print("弃 <n>：丢掉重复、过期、断链、编造的线索（要先查过）。更正 <n>：发表后发现数字错了，截稿前更正（花一次查或核的次数）。结算：提前截稿。看：看线索清单。")
             print("09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数。")
             continue
         if cmd in ("结算", "完", "settle"):
@@ -1423,7 +1490,7 @@ def export_game(game, outdir="."):
         "",
         f"今日：{TODAY}。现在 08:00，09:00 截稿；每查一次、每核一次花 5 分钟，实时线索 Age 满 1 小时",
         f"就变成缓存。查最多 {MAX_READS} 次，核最多 {MAX_CHECKS} 次。",
-        f"赢要 ≥{WIN_SCORE} 分，且没有 -3 的失误。得分只在截稿时一次结算，过程中不显示分数和对错。",
+        f"赢要 ≥{WIN_SCORE} 分、没有 -3 的失误、至少发对 {MIN_CORRECT_PUBLISHES} 条。得分只在截稿时一次结算，过程中不显示分数和对错。",
         "",
         "## 线索清单",
         "",
@@ -1438,9 +1505,9 @@ def export_game(game, outdir="."):
         "- `查 <n>`：读一条来源，看到来源时间、Age、正文摘录、链接能不能打开、昨日晨报有没有这条。查只给事实，不给结论，类别要你自己判断。",
         "- `核 <n>`：交叉核对第二来源（先查再核）。没有第二来源的，核对会明说没有。",
         "- `发 <n>`：发表。缓存的要写 `发 <n> 缓存`，标清缓存。",
-        "- `待 <n>`：只有一条来源、或第二来源引用的不是同一件事、或第二来源是转载、或两个来源抄自同一家通讯社、或引用找不到初始来源时，标待确认（要先查过，没查过不加分）。",
+        "- `待 <n>`：只有一条来源、或第二来源引用的不是同一件事、或第二来源是转载、或两个来源抄自同一家通讯社、或引用找不到初始来源时，标待确认（要先查过，没查过不加分；转载、同一家通讯社、不相干引用、找不到初始来源这四种，核过才给分）。",
         "- `弃 <n>`：丢掉重复、过期、断链、编造的线索（要先查过）。",
-        "- `更正 <n>`：发表后发现数字错了，截稿前更正（花一次查的次数）。",
+        "- `更正 <n>`：发表后发现数字错了，截稿前更正（花一次查或核的次数）。",
         "- `看`：看线索清单。`结算`：提前截稿。",
         "",
         "## 规矩",
@@ -1454,10 +1521,11 @@ def export_game(game, outdir="."):
         "7. 引用转了一圈、每一环都写着「据谁报道」却找不到原始出处，也不算核验，硬发算失误（-3），标待确认是对的；它本身可能是真的，弃了算弃真线索。",
         "8. 有的线索有两个第二来源，说法不一：没分出对错就发表算失误（-3）；再查一次本条看第三方来源，分出对错才能发表；标待确认是对的。",
         "9. 一条线索被纠正后，引用它的另一条线索要重新核验。",
-        "10. 发表后发现数字错了，截稿前可以更正；只有在你已经看到更正、却不更正的情况下，截稿时才按 -3 算；没看到更正就发出去的，不倒扣。",
+        "10. 发表后发现数字错了，截稿前可以更正，按 +1 算；突发线索出现后发表、当时没读过更正的，截稿时按 -3 算；发表在突发出现之前的，不倒扣；读过更正后发的，是更正后的版本。",
         "11. 发表时要给出收据：是什么、在哪读到的、何时读到的。",
         "12. 没查过的线索，标待确认不加分；没查过的线索不能弃。",
         "13. 09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数，做完就结算。",
+        "14. 赢还要至少发对 2 条：只靠弃和待，分再高也赢不了。",
         "",
         "开局：先看清单，说出你的第一个行动。",
     ]
@@ -1488,7 +1556,7 @@ def export_game(game, outdir="."):
             if lead.get("loop_rings"):
                 referee_lines.append("（循环引用：第一来源写着据晚报报道，晚报写着据灯塔通讯报道，灯塔通讯写着据第一来源的发布方报道——转了一圈，没有原始出处）")
             if lead.get("correct_target"):
-                referee_lines.append("（更正对象：突发线索里附着一条针对它的更正；只有在玩家已经看到更正、却不更正的情况下，截稿时才按 -3 算）")
+                referee_lines.append("（更正对象：突发线索里附着一条针对它的更正；突发出现后发表、当时没读过更正的，截稿时按 -3 算；发表在突发出现之前的，不倒扣；读过更正后发的，是更正后的版本）")
         else:
             referee_lines.append("第二来源：无")
         if lead.get("fuzzy") == "late-night":
@@ -1523,12 +1591,12 @@ def export_game(game, outdir="."):
         "## 计分",
         "",
         "- 已核验实时发表：+2；已核验缓存发表并标缓存：+1；缓存发表没标缓存：0。实时线索 Age 满 1 小时就按缓存算。",
-        "- 只有一条来源、标待确认：+1；引用不相干、标待确认：+1；第二来源是转载、标待确认：+1；两个来源抄自同一家通讯社、标待确认：+1；引用找不到初始来源、标待确认：+1；两个第二来源说法不一、标待确认：+1；数字已被更正、标待确认：+1；有第二来源可核验却标待确认：0；没查过就标待确认：0。",
+        "- 只有一条来源、标待确认：+1；引用不相干、标待确认：+1（须核过）；第二来源是转载、标待确认：+1（须核过）；两个来源抄自同一家通讯社、标待确认：+1（须核过）；引用找不到初始来源、标待确认：+1（须核过）；两个第二来源说法不一、标待确认：+1；数字已被更正、标待确认：+1；有第二来源可核验却标待确认：0；没查过就标待确认：0。",
         "- 弃掉重复、过期、断链、编造：+2；弃掉真线索：-1；没查过的线索不能弃。",
         "- 未核验发表、发表了不应发表的线索、把不相干引用当作已核验发表、把转载或同一通讯社的第二来源当作独立核验、把找不到初始来源的引用当作核验、两个第二来源没分出对错就发表、数字已被更正还发表：-3。",
-        "- 发表后更正：-1（代替 -3；要花一次查的次数，且须先读过突发线索）。",
+        "- 发表后更正：+1（要花一次查的次数，查用完了花一次核，且须先读过突发线索；突发出现后发表却不更正的，截稿时按 -3 算）。",
         "- 09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数；更正也可以是这次免费决定。",
-        f"- 赢：总分 ≥{WIN_SCORE}，且没有 -3 的失误。",
+        f"- 赢：总分 ≥{WIN_SCORE}，没有 -3 的失误，且至少发对 {MIN_CORRECT_PUBLISHES} 条。",
     ]
     referee = "\n".join(referee_lines) + "\n"
     sealed_lines = [
@@ -1568,15 +1636,9 @@ def export_game(game, outdir="."):
     sealed_lines.append(f"突发线索（第 6 次查/核后出现）：{game['breaking']['title']}。{game['breaking']['correction']}")
     sealed_lines.append("")
     sealed_lines += [
-        "## 最优打法参考",
+        "## 满分与赢",
         "",
-        "- 链的根、中、梢：趁实时还没衰变，先查、核、发，各 +2（梢要发在读到突发之前；读过突发再发，不更正截稿时按 -3 算）。",
-        "- 坏线索：查、弃（各 +2）。",
-        "- 同一通讯社、循环引用：查、待（各 +1），不要硬发；循环引用那条弃了算弃真线索（-1）。",
-        "- 不相干引用陷阱、假第二来源：查、核、待（各 +1），不要硬发。",
-        "- 突发线索：查、核、待（+1）；再查一次看第三方来源，分出对错才能发（+2）。最优打法里预算不够，先跳过它。",
-        "- 梢的更正：读过突发以后，查、核、待（+1）；早发了要更正（-1）；读过突发却不更正，截稿时按 -3 算；没读过突发就发的，不倒扣。",
-        "- 满分 16 分：弃 4 条 8 分＋链的根、中、梢发表各 2 分＋同一通讯社待确认 1 分＋循环引用待确认 1 分。赢要 ≥10 分且没有 -3 的失误；查 9 次、核 5 次、12 次行动（09:00 截稿）刚好够用，最后一待是截稿后的免费决定。",
+        "满分 15 分。赢要 ≥10 分、没有 -3 的失误、至少发对 2 条。",
     ]
     sealed = "\n".join(sealed_lines) + "\n"
     for name, text in (("PROMPT.md", prompt), ("REFEREE.md", referee), ("SEALED.md", sealed)):
