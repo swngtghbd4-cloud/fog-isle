@@ -1503,5 +1503,47 @@ class TestV7(unittest.TestCase):
         self.assertNotIn("2026-11-29 17:55", text)
 
 
+class TestV71(unittest.TestCase):
+    """v7.1（真正定版）：幕僚长盲玩 v7（种子 8264、3157，两局 14/15 分）
+    剩下的 2 处不影响计分的小瑕疵。"""
+
+    def test_breaking_second_sources_after_breaking(self):
+        """问题 1：突发两个第二来源的时间要在突发出现（08:30）之后，
+        且来源一早于来源二；不再是事情发生之前就写好的报道。"""
+        for seed in range(200):
+            g = mv.generate_game(seed)
+            b = g["breaking"]
+            t_a = b["second_a"]["time"].split(" ")[1]
+            t_b = b["second_b"]["time"].split(" ")[1]
+            self.assertGreater(t_a, "08:30",
+                               f"seed {seed} second_a {t_a} 早于突发")
+            self.assertGreater(t_b, "08:30",
+                               f"seed {seed} second_b {t_b} 早于突发")
+            self.assertLess(t_a, t_b,
+                            f"seed {seed} second_a {t_a} 不早于 second_b {t_b}")
+        # 种子 8264、3157 的原案：原来是 07:25 / 07:52 和 07:25 / 07:35。
+        for seed in (8264, 3157):
+            g = mv.generate_game(seed)
+            b = g["breaking"]
+            self.assertGreater(b["second_a"]["time"].split(" ")[1], "08:30")
+            self.assertGreater(b["second_b"]["time"].split(" ")[1], "08:30")
+
+    def test_citation_prompt_does_not_promise_cited_time(self):
+        """问题 2：核引用时的提示不再写「对照两条的标题、时间、摘录」——
+        v7 起被引用那条的来源时间就不显示了，提示只写标题和摘录。"""
+        for seed in range(200):
+            g = mv.generate_game(seed)
+            for lead in g["leads"]:
+                if not (lead.get("cites") or lead.get("trap_cite")):
+                    continue
+                text = mv.check_reveal(lead, g)
+                self.assertNotIn("对照两条的标题、时间、摘录", text,
+                                 f"seed {seed} check {lead['id']} 还在承诺被引时间")
+        g = mv.generate_game(7719)
+        text = mv.check_reveal(
+            next(l for l in g["leads"] if l["id"] == 3), g)
+        self.assertIn("对照两条的标题、摘录", text)
+
+
 if __name__ == "__main__":
     unittest.main()
