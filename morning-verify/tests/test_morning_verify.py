@@ -11,39 +11,27 @@ import game as mv  # noqa: E402
 
 
 def optimal_state(seed):
-    """按最优打法打一局（14 分，赢）：根先行（趁实时还没衰变），
-    再弃 4 条坏线索（第 6 次行动后突发出现），读突发、核、待，
-    读梢、核、待（更正栏已见过），读同一通讯社、待，读循环引用、待。
-    链的中、陷阱、假第二来源预算不够，先跳过。返回 state。"""
+    """v5 的最优打法（16 分，赢）：根、中、梢三条链线索趁实时还没衰变，
+    先查核发，各 +2（梢发在读到突发之前，没见过更正，截稿不倒扣）；
+    4 条坏线索查弃 +8；同一通讯社查待 +1，循环引用查待 +1。
+    突发、陷阱、假第二来源跳过。读 9 次（正好用完），核 3 次，
+    时钟正好 09:00，最后一待是截稿后的免费决定。返回 state。"""
     g = mv.generate_game(seed)
     st = mv.GameState(g)
     root, mid, tip = g["linked"]
+    for n in (root, mid, tip):
+        ok, _ = st.do_read(n)
+        assert ok, f"read chain {n} failed"
+        ok, _ = st.do_check(n)
+        assert ok, f"check chain {n} failed"
+        ok, _, pts = st.do_publish(n)
+        assert ok and pts == 2, f"publish chain {n}: {pts}"
     bads = [l["id"] for l in g["leads"] if l["category"] in mv.BAD_CATEGORIES]
-    ok, _ = st.do_read(root)
-    assert ok, "read root failed"
-    ok, _ = st.do_check(root)
-    assert ok, "check root failed"
-    ok, _, pts = st.do_publish(root)
-    assert ok and pts == 2, f"publish root: {pts}"
     for n in bads:
         ok, _ = st.do_read(n)
         assert ok, f"read bad {n} failed"
         ok, _, pts = st.do_drop(n)
         assert ok and pts == 2, f"drop bad {n}: {pts}"
-    assert st.breaking_added, "breaking did not arrive"
-    b = st.breaking_id
-    ok, _ = st.do_read(b)
-    assert ok, "read breaking failed"
-    ok, _ = st.do_check(b)
-    assert ok, "check breaking failed"
-    ok, _, pts = st.do_hold(b)
-    assert ok and pts == 1, f"hold breaking: {pts}"
-    ok, _ = st.do_read(tip)
-    assert ok, "read tip failed"
-    ok, _ = st.do_check(tip)
-    assert ok, "check tip failed"
-    ok, _, pts = st.do_hold(tip)
-    assert ok and pts == 1, f"hold tip: {pts}"
     ok, _ = st.do_read(g["wire"])
     assert ok, "read wire failed"
     ok, _, pts = st.do_hold(g["wire"])
@@ -151,7 +139,8 @@ class TestGeneration(unittest.TestCase):
             self.assertEqual(fake["second_event"], fake["event"])
 
     def test_fuzzy_late_night_randomised(self):
-        """深夜预告稿按种子随机出现（约 60% 的局），不是每局都有。"""
+        """深夜预告稿按种子随机出现（约 60% 的局），不是每局都有。
+        v5：预告稿不再上链，改在一条非链上的缓存线索上。"""
         present = 0
         for seed in range(200):
             g = mv.generate_game(seed)
@@ -163,7 +152,7 @@ class TestGeneration(unittest.TestCase):
                 self.assertEqual(lead["category"], "cached")
                 self.assertEqual(lead["source_time"], f"{mv.YESTERDAY} 23:50")
                 self.assertEqual(lead["age"], 29400)
-                self.assertIn(lead["id"], g["linked"])
+                self.assertNotIn(lead["id"], g["linked"])
                 text = mv.read_reveal(lead)
                 self.assertIn("23:50", text)
                 self.assertNotIn("状态：", text)
@@ -270,12 +259,15 @@ class TestNoSpoilers(unittest.TestCase):
         self.assertNotIn("分", msg)
         self.assertNotIn("+2", msg)
         bad = next(l["id"] for l in g["leads"] if l["category"] in mv.BAD_CATEGORIES)
+        st.do_read(bad)
         ok, msg, pts = st.do_drop(bad)
         self.assertEqual(pts, 2)
         self.assertNotIn("分", msg)
+        st.do_read(g["trap"])
         ok, msg, pts = st.do_hold(g["trap"])
         self.assertEqual(pts, 1)
         self.assertNotIn("分", msg)
+        st.do_read(g["fake"])
         ok, msg, pts = st.do_hold(g["fake"])
         self.assertEqual(pts, 1)
         self.assertNotIn("分", msg)
@@ -316,6 +308,7 @@ class TestActions(unittest.TestCase):
         g = mv.generate_game(42)
         st = mv.GameState(g)
         bad = next(l["id"] for l in g["leads"] if l["category"] in mv.BAD_CATEGORIES)
+        st.do_read(bad)
         ok, msg, pts = st.do_drop(bad)
         self.assertTrue(ok)
         self.assertEqual(pts, 2)
@@ -324,24 +317,26 @@ class TestActions(unittest.TestCase):
         g = mv.generate_game(42)
         st = mv.GameState(g)
         live = next(l["id"] for l in g["leads"] if l["category"] == "live")
+        st.do_read(live)
         ok, msg, pts = st.do_drop(live)
         self.assertEqual(pts, -1)
 
     def test_cached_publish_needs_label(self):
-        g = mv.generate_game(42)
-        st = mv.GameState(g)
-        cached = next(l["id"] for l in g["leads"]
-                      if l["category"] == "cached" and l["has_second"]
-                      and l["id"] not in (g["trap"], g["fake"], g["wire"], g["loop"]))
-        st.do_read(cached)
-        st.do_check(cached)
-        ok, msg, pts = st.do_publish(cached, label_cached=False)
-        self.assertEqual(pts, 0)
-        st2 = mv.GameState(g)
-        st2.do_read(cached)
-        st2.do_check(cached)
-        ok, msg, pts = st2.do_publish(cached, label_cached=True)
-        self.assertEqual(pts, 1)
+        """缓存线索发表要标「缓存」才 +1，不标 0 分。v5 里链全是实时，
+        没有一条普通的缓存线索能发表，就用一条衰变后的实时线索测
+        同一条规则：时钟拨到来源时间 +1 小时那一刻，它就变成缓存。"""
+        for label, want in ((False, 0), (True, 1)):
+            g = mv.generate_game(42)
+            st = mv.GameState(g)
+            live = next(l["id"] for l in g["leads"]
+                        if l["category"] == "live" and l["has_second"]
+                        and l["id"] not in (g["trap"], g["fake"], g["wire"], g["loop"]))
+            st.do_read(live)
+            st.do_check(live)
+            st.clock_min = st.leads[live]["source_min"] + 60
+            self.assertEqual(st._eff_cat(st.leads[live]), "cached")
+            ok, msg, pts = st.do_publish(live, label_cached=label)
+            self.assertEqual(pts, want, f"label_cached={label}")
 
     def _find_seed_with_fuzzy(self, kind):
         for seed in range(100):
@@ -351,19 +346,21 @@ class TestActions(unittest.TestCase):
         self.fail(f"no seed with fuzzy {kind} in 0..99")
 
     def test_late_night_is_cached_not_live(self):
+        """深夜预告稿按缓存处理：来源昨日 23:50，Age 29400（≥1 小时），
+        有效类别是缓存，不是实时。v5 里它在一条非链上的缓存线索上
+        （陷阱/假第二来源/同一通讯社/循环引用之一），发表按那条的
+        角色算分，所以这里只验类别，不验发表分。"""
         seed = self._find_seed_with_fuzzy("late-night")
         g = mv.generate_game(seed)
-        late = next(l["id"] for l in g["leads"] if l.get("fuzzy") == "late-night")
+        late = next(l for l in g["leads"] if l.get("fuzzy") == "late-night")
+        self.assertEqual(late["category"], "cached")
+        self.assertNotIn(late["id"], g["linked"])
+        self.assertEqual(late["source_time"], f"{mv.YESTERDAY} 23:50")
         st = mv.GameState(g)
-        st.do_read(late)
-        st.do_check(late)
-        ok, msg, pts = st.do_publish(late, label_cached=False)
-        self.assertEqual(pts, 0)
-        st2 = mv.GameState(g)
-        st2.do_read(late)
-        st2.do_check(late)
-        ok, msg, pts = st2.do_publish(late, label_cached=True)
-        self.assertEqual(pts, 1)
+        self.assertEqual(mv.age_now(late, mv.START_MIN), 29400)
+        self.assertEqual(st._eff_cat(late), "cached")
+        st.do_read(late["id"])
+        self.assertEqual(st._eff_cat(late), "cached")
 
     def test_lookalike_drop_is_plus2_publish_is_minus3(self):
         seed = self._find_seed_with_fuzzy("lookalike")
@@ -441,6 +438,7 @@ class TestActions(unittest.TestCase):
         st.do_check(tip)
         self.assertTrue(st.crossed[mid])
         self.assertTrue(st.crossed[tip])
+        st.do_read(root)
         ok, msg, pts = st.do_drop(root)
         self.assertTrue(ok)
         # 延迟揭示：弃的消息里不提波及、不提失效。
@@ -457,6 +455,7 @@ class TestActions(unittest.TestCase):
         g = mv.generate_game(42)
         root, mid, tip = g["linked"]
         st = mv.GameState(g)
+        st.do_read(root)
         st.do_drop(root)
         self.assertIn("被波及，需重核", mv.list_text(st))
         ok, msg = st.do_read(mid)
@@ -474,6 +473,7 @@ class TestActions(unittest.TestCase):
         g = mv.generate_game(42)
         root, mid, tip = g["linked"]
         st = mv.GameState(g)
+        st.do_read(mid)
         st.do_drop(mid)
         self.assertTrue(st.blast[tip])
         self.assertFalse(st.blast[root])
@@ -495,10 +495,10 @@ class TestActions(unittest.TestCase):
         for seed in (7, 42, 9137, 2026):
             st = optimal_state(seed)
             self.assertTrue(st.win(), f"seed {seed}: score={st.score}, minus3={st.minus3}")
-            self.assertEqual(st.score, 14, f"seed {seed}")
+            self.assertEqual(st.score, 16, f"seed {seed}")
             self.assertEqual(st.minus3, 0)
             published = [i for i, v in st.resolved.items() if v == "发"]
-            self.assertEqual(len(published), 1)
+            self.assertEqual(len(published), 3)
             self.assertEqual(len(published), len(st.receipt))
             for line in st.receipt:
                 self.assertIn("https://", line)
@@ -514,7 +514,7 @@ class TestActions(unittest.TestCase):
         self.assertFalse(port_events <= chain_events)
         st = optimal_state(9137)
         self.assertTrue(st.win())
-        self.assertEqual(st.score, 14)
+        self.assertEqual(st.score, 16)
 
 
 class TestExport(unittest.TestCase):
@@ -611,7 +611,8 @@ class TestV4(unittest.TestCase):
         self.assertIsNotNone(b)
         self.assertEqual(st.leads[b]["title"], "码头突发大雾，渡轮临时停航")
         self.assertTrue(st.leads[b]["conflict"])
-        # 突发线索计分：待 +1。
+        # 突发线索计分：读过再待 +1。
+        st.do_read(b)
         st.do_check(b)
         ok, _, pts = st.do_hold(b)
         self.assertEqual(pts, 1)
@@ -689,7 +690,8 @@ class TestV4(unittest.TestCase):
 
     def test_correction_after_publishing(self):
         """发表后发现数字错了：更正把 -3 减到 -1，要花一次查的次数；
-        不更正，截稿时按 -3 算；读过突发以后再待，就是 +1。"""
+        读过突发（见过更正）却不更正，截稿时按 -3 算；没读过突发就发
+        的，玩家当时不可能知道，截稿时不倒扣；读过突发以后再待，就是 +1。"""
         g = mv.generate_game(42)
         st = mv.GameState(g)
         root, mid, tip = g["linked"]
@@ -711,16 +713,30 @@ class TestV4(unittest.TestCase):
         self.assertEqual(st.reads_used, reads_before + 1)
         self.assertEqual(st.points[tip], -1)
         self.assertEqual(st.minus3, 0)
-        # 不更正：截稿时按 -3 算。
+        # 不更正：读过突发（见过更正）却不更正，截稿时按 -3 算。
         g2 = mv.generate_game(42)
         st2 = mv.GameState(g2)
         root2, mid2, tip2 = g2["linked"]
         st2.do_read(tip2)
         st2.do_check(tip2)
         st2.do_publish(tip2)
-        st2.settle_text()  # 结算时统一算一次：发表后没更正，按 -3 算。
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:5]:
+            st2.do_read(n)
+        st2.do_read(st2.breaking_id)
+        self.assertTrue(st2.notice_seen)
+        st2.settle_text()  # 结算时统一算一次：见过更正却没更正，按 -3 算。
         self.assertEqual(st2.points[tip2], -3)
         self.assertEqual(st2.minus3, 1)
+        # 没读过突发就发：玩家当时不可能知道，截稿时不倒扣。
+        g2b = mv.generate_game(42)
+        st2b = mv.GameState(g2b)
+        root2b, mid2b, tip2b = g2b["linked"]
+        st2b.do_read(tip2b)
+        st2b.do_check(tip2b)
+        st2b.do_publish(tip2b)
+        st2b.settle_text()
+        self.assertEqual(st2b.points[tip2b], 2)
+        self.assertEqual(st2b.minus3, 0)
         # 读过突发以后再待：+1。
         g3 = mv.generate_game(42)
         st3 = mv.GameState(g3)
@@ -767,6 +783,7 @@ class TestV4(unittest.TestCase):
         ok, _, pts = st2.do_hold(loop)
         self.assertEqual(pts, 1)
         st3 = mv.GameState(mv.generate_game(42))
+        st3.do_read(loop)
         ok, _, pts = st3.do_drop(loop)
         self.assertEqual(pts, -1)
 
@@ -785,7 +802,7 @@ class TestV4(unittest.TestCase):
         for seed in (7, 42, 9137, 2026):
             st = optimal_state(seed)
             self.assertTrue(st.win(), f"seed {seed}: score={st.score}")
-            self.assertEqual(st.score, 14, f"seed {seed}")
+            self.assertEqual(st.score, 16, f"seed {seed}")
             self.assertEqual(st.reads_used, mv.MAX_READS)
             self.assertLessEqual(st.checks_used, mv.MAX_CHECKS)
 
@@ -795,6 +812,294 @@ class TestV4(unittest.TestCase):
             cats = {l["category"] for l in g["leads"]}
             for want in ("live", "cached", "duplicate", "stale", "broken", "fabricated"):
                 self.assertIn(want, cats, f"seed {seed} missing {want}")
+
+
+class TestV5(unittest.TestCase):
+    """v5：幕僚长盲玩 v4（种子 5821，12/14 分）的 8 个问题 + 2 条建议。"""
+
+    def test_hold_unread_scores_zero(self):
+        """问题 1：没查过就标待确认，不加分。v4 里全标待确认不读能拿 4 分。"""
+        for seed in (5821, 101, 202, 303):
+            g = mv.generate_game(seed)
+            st = mv.GameState(g)
+            for l in g["leads"]:
+                ok, msg, pts = st.do_hold(l["id"])
+                self.assertTrue(ok)
+                self.assertEqual(pts, 0, f"seed {seed} lead {l['id']}")
+            self.assertEqual(st.score, 0)
+        # 读过再待，正常 +1。
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        st.do_read(g["trap"])
+        ok, _, pts = st.do_hold(g["trap"])
+        self.assertEqual(pts, 1)
+
+    def test_chain_is_all_live_with_strictly_increasing_times(self):
+        """问题 2：引用链三条全是实时，来源时间严格递增；陷阱引用的
+        来源早于陷阱本身；循环引用的环早于它引用的那条。"""
+        for seed in range(200):
+            g = mv.generate_game(seed)
+            by_id = {l["id"]: l for l in g["leads"]}
+            chain = [by_id[i] for i in g["linked"]]
+            self.assertTrue(all(l["category"] == "live" for l in chain), seed)
+            times = [l["source_min"] for l in chain]
+            self.assertEqual(times, sorted(times), seed)
+            self.assertEqual(len(set(times)), 3, seed)
+            trap = by_id[g["trap"]]
+            cited = by_id[trap["trap_cite"]]
+            self.assertLess(cited["source_min"], trap["source_min"], seed)
+            self.assertNotEqual(trap["event"], cited["event"], seed)
+            loop = by_id[g["loop"]]
+
+            def to_min(t):
+                d, hm = t.split(" ")
+                h, m = map(int, hm.split(":"))
+                return h * 60 + m if d == mv.TODAY else h * 60 + m - 1440
+
+            ring_times = [to_min(r["time"]) for r in loop["loop_rings"]]
+            self.assertLess(ring_times[1], ring_times[0], seed)
+            self.assertLess(ring_times[0], loop["source_min"], seed)
+
+    def test_correction_is_tip_only_number(self):
+        """问题 3a：更正改的是只有梢自己才有的数字（现场照片张数），
+        根和晚报的摘录里都没有，不牵连引用链上游。"""
+        for seed in (7, 42, 5821, 9137, 2026):
+            g = mv.generate_game(seed)
+            by_id = {l["id"]: l for l in g["leads"]}
+            root, mid, tip = (by_id[i] for i in g["linked"])
+            self.assertIn("五张现场照片", tip["excerpt"])
+            self.assertNotIn("照片", root["excerpt"])
+            self.assertNotIn("照片", mid["excerpt"])
+            self.assertNotIn("照片", root["second_excerpt"])
+            self.assertEqual(g["breaking"]["correction_right"], "三张现场照片")
+            self.assertIn("三张现场照片", g["breaking"]["correction"])
+
+    def test_no_retroactive_deduction(self):
+        """问题 3b：没读过突发就发的，截稿时不倒扣；读过突发却不更正的，才倒扣。"""
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        root, mid, tip = g["linked"]
+        st.do_read(tip)
+        st.do_check(tip)
+        st.do_publish(tip)
+        st.settle_text()
+        self.assertEqual(st.points[tip], 2)
+        self.assertEqual(st.minus3, 0)
+        g2 = mv.generate_game(42)
+        st2 = mv.GameState(g2)
+        root2, mid2, tip2 = g2["linked"]
+        st2.do_read(tip2)
+        st2.do_check(tip2)
+        st2.do_publish(tip2)
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:5]:
+            st2.do_read(n)
+        st2.do_read(st2.breaking_id)
+        self.assertTrue(st2.notice_seen)
+        st2.settle_text()
+        self.assertEqual(st2.points[tip2], -3)
+        self.assertEqual(st2.minus3, 1)
+
+    def test_receipt_labels_are_honest(self):
+        """问题 4：收据写实话——标缓存只看玩家是不是真的传了「缓存」；
+        读取时间写实际读的那一刻；结算用决定当时的有效类别。"""
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        root = g["linked"][0]
+        st.do_read(root)   # 08:05
+        st.do_check(root)  # 08:10
+        st.clock_min = st.leads[root]["source_min"] + 60  # 刚好衰变
+        self.assertEqual(st._eff_cat(st.leads[root]), "cached")
+        ok, _, pts = st.do_publish(root, label_cached=False)
+        self.assertEqual(pts, 0)
+        self.assertEqual(len(st.receipt), 1)
+        self.assertIn("08:05 读取", st.receipt[0])
+        self.assertIn("未标缓存", st.receipt[0])
+        g2 = mv.generate_game(42)
+        st2 = mv.GameState(g2)
+        root2 = g2["linked"][0]
+        st2.do_read(root2)
+        st2.do_check(root2)
+        st2.clock_min = st2.leads[root2]["source_min"] + 60
+        ok, _, pts = st2.do_publish(root2, label_cached=True)
+        self.assertEqual(pts, 1)
+        self.assertIn("标缓存", st2.receipt[0])
+        txt = st.settle_text()
+        line = next(l for l in txt.splitlines() if f"【{root}】" in l and "分" in l)
+        self.assertIn("缓存", line)
+        self.assertNotIn("鲜活", line)
+
+    def test_age_math_all_categories(self):
+        """问题 5：所有类别的 Age 都等于时钟减来源时间。"""
+        for seed in (7, 42, 5821, 9137, 2026):
+            g = mv.generate_game(seed)
+            for lead in g["leads"]:
+                if lead.get("source_min") is None:
+                    continue
+                for clock in (mv.START_MIN, mv.START_MIN + 40, mv.DEADLINE_MIN):
+                    want = (clock - lead["source_min"]) * 60
+                    self.assertEqual(mv.age_now(lead, clock), want,
+                                     f"seed {seed} lead {lead['id']} {lead['category']} clock {clock}")
+        # 种子 5821 的过期线索：08:40 的 Age 是 256200，不是 205800。
+        g = mv.generate_game(5821)
+        stale = next(l for l in g["leads"] if l["category"] == "stale")
+        self.assertEqual(mv.age_now(stale, 520), 256200)
+
+    def test_free_decision_after_deadline(self):
+        """问题 7：时钟到 09:00 时，还能再做一次决定，不花时间也不花次数；
+        查/核已经来不及了；做完就结算。走交互循环验。"""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cmds = ["查 2", "核 2", "发 2", "查 3", "核 3", "发 3", "查 4", "核 4", "发 4",
+                "查 1", "弃 1", "查 5", "弃 5", "查 10", "弃 10", "查 11", "弃 11",
+                "查 8", "待 8", "查 9", "查 1", "待 9"]
+        r = subprocess.run([sys.executable, "game.py", "--seed", "7"],
+                           cwd=root, input="\n".join(cmds) + "\n",
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("09:00 到了。截稿前还可以再做一次决定", r.stdout)
+        self.assertIn("已经截稿，不能再查/核", r.stdout)
+        self.assertIn("总分：16 分", r.stdout)
+        self.assertIn("赢了", r.stdout)
+
+    def test_free_correction_costs_no_read_or_time(self):
+        """问题 7 的更正版：截稿后的免费决定也可以是更正，不花查的次数和时间。"""
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        root, mid, tip = g["linked"]
+        st.do_read(tip)
+        st.do_check(tip)
+        st.do_publish(tip)
+        for n in [l["id"] for l in g["leads"] if l["id"] != tip][:5]:
+            st.do_read(n)
+        st.do_read(st.breaking_id)
+        self.assertTrue(st.notice_seen)
+        st.clock_min = mv.DEADLINE_MIN
+        reads_before = st.reads_used
+        ok, msg, pts = st.do_correct(tip, free=True)
+        self.assertTrue(ok, msg)
+        self.assertEqual(pts, -1)
+        self.assertEqual(st.reads_used, reads_before)
+        self.assertEqual(st.clock_min, mv.DEADLINE_MIN)
+        self.assertTrue(st.free_used)
+        # 非免费的更正在截稿后不行。
+        g2 = mv.generate_game(42)
+        st2 = mv.GameState(g2)
+        root2, mid2, tip2 = g2["linked"]
+        st2.do_read(tip2)
+        st2.do_check(tip2)
+        st2.do_publish(tip2)
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:5]:
+            st2.do_read(n)
+        st2.do_read(st2.breaking_id)
+        st2.clock_min = mv.DEADLINE_MIN
+        ok, msg, pts = st2.do_correct(tip2)
+        self.assertFalse(ok)
+
+    def test_drop_requires_read(self):
+        """问题 8：没查过不能弃；查过再弃，正常计分。"""
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        bad = next(l["id"] for l in g["leads"] if l["category"] in mv.BAD_CATEGORIES)
+        ok, msg, pts = st.do_drop(bad)
+        self.assertFalse(ok)
+        self.assertIn("没查过不能弃", msg)
+        self.assertEqual(pts, 0)
+        self.assertIsNone(st.resolved[bad])
+        st.do_read(bad)
+        ok, msg, pts = st.do_drop(bad)
+        self.assertTrue(ok)
+        self.assertEqual(pts, 2)
+
+    def test_exploit_sweep(self):
+        """建议 (a)：200 局刷分打法横扫——全标待确认不读、只读不发、
+        没查就弃、没查就发，四种都赢不了，也超不过满分 16。"""
+        for seed in range(200):
+            # (i) 全标待确认，不读。
+            g = mv.generate_game(seed)
+            st = mv.GameState(g)
+            for l in g["leads"]:
+                st.do_hold(l["id"])
+            st.settle_text()
+            self.assertEqual(st.score, 0, f"seed {seed} hold-all")
+            self.assertFalse(st.win())
+            # (ii) 只读不发，读过的全标待确认。
+            g = mv.generate_game(seed)
+            st = mv.GameState(g)
+            for l in g["leads"]:
+                if st.reads_used >= mv.MAX_READS:
+                    break
+                st.do_read(l["id"])
+                st.do_hold(l["id"])
+            if st.breaking_added and st.reads_used < mv.MAX_READS:
+                st.do_read(st.breaking_id)
+                st.do_hold(st.breaking_id)
+            st.settle_text()
+            self.assertLess(st.score, mv.WIN_SCORE, f"seed {seed} read-only")
+            self.assertFalse(st.win())
+            # (iii) 没查就弃：全被拒绝，0 分。
+            g = mv.generate_game(seed)
+            st = mv.GameState(g)
+            for l in g["leads"]:
+                ok, _, _ = st.do_drop(l["id"])
+                self.assertFalse(ok, f"seed {seed} drop unread {l['id']}")
+            st.settle_text()
+            self.assertEqual(st.score, 0, f"seed {seed} drop-all")
+            # (iv) 没查就发：全是 -3。
+            g = mv.generate_game(seed)
+            st = mv.GameState(g)
+            for l in g["leads"]:
+                st.do_publish(l["id"])
+            st.settle_text()
+            self.assertLess(st.score, 0, f"seed {seed} publish-all")
+            self.assertFalse(st.win())
+            self.assertGreater(st.minus3, 0)
+
+    def test_documented_constants_match_code(self):
+        """核对（audit）：README/DESIGN 里写的预算、满分、赢的门槛，
+        要和代码里的常量一致。"""
+        self.assertEqual(mv.MAX_READS, 9)
+        self.assertEqual(mv.MAX_CHECKS, 5)
+        self.assertEqual(mv.WIN_SCORE, 10)
+        self.assertEqual(mv.DEADLINE_MIN - mv.START_MIN, 60)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for name in ("README.md", "DESIGN.md"):
+            text = open(os.path.join(root, name), encoding="utf-8").read()
+            self.assertIn("查 9 次", text, name)
+            self.assertIn("核 5 次", text, name)
+            self.assertIn("16 分", text, name)
+            self.assertIn("≥10 分", text, name)
+        # 满分 16 是最优打法在 200 局上都打得出来的数，不是写上去的。
+        for seed in range(200):
+            self.assertEqual(optimal_state(seed).score, 16, f"seed {seed}")
+
+    def test_settlement_evidence_lines(self):
+        """建议 (b)：结算时每条线索写明凭哪条证据做的判断、漏看了哪条证据。"""
+        g = mv.generate_game(7)
+        st = mv.GameState(g)
+        root, mid, tip = g["linked"]
+        st.do_read(root)
+        st.do_check(root)
+        st.do_publish(root)
+        trap = g["trap"]
+        st.do_read(trap)
+        st.do_check(trap)
+        st.do_publish(trap)  # 发错了：-3。
+        txt = st.settle_text()
+        self.assertIn("凭：", txt)
+        self.assertIn("漏看：", txt)
+        lines = txt.splitlines()
+        for j, line in enumerate(lines):
+            if f"【{root}】" in line and "分" in line:
+                self.assertIn("查（", lines[j + 1])
+                self.assertIn("核：", lines[j + 1])
+                self.assertIn("漏看：没有", lines[j + 1])
+            if f"【{trap}】" in line and "分" in line:
+                self.assertIn("漏看：没对照第二来源讲的是不是同一件事", lines[j + 1])
+        # 没处理过的：凭是「没处理过」，漏看是「没查过这条」。
+        untouched = next(i for i, v in st.resolved.items() if v is None)
+        for j, line in enumerate(lines):
+            if f"【{untouched}】" in line and "分" in line:
+                self.assertIn("凭：没处理过", lines[j + 1])
+                self.assertIn("漏看：没查过这条", lines[j + 1])
 
 
 if __name__ == "__main__":
