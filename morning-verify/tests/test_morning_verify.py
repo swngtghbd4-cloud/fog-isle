@@ -11,15 +11,18 @@ import game as mv  # noqa: E402
 
 
 def optimal_state(seed):
-    """v5 的最优打法（16 分，赢）：根、中、梢三条链线索趁实时还没衰变，
-    先查核发，各 +2（梢发在读到突发之前，没见过更正，截稿不倒扣）；
-    4 条坏线索查弃 +8；同一通讯社查待 +1，循环引用查待 +1。
-    突发、陷阱、假第二来源跳过。读 9 次（正好用完），核 3 次，
-    时钟正好 09:00，最后一待是截稿后的免费决定。返回 state。"""
+    """v6 的最优打法（15 分，赢）：链的根、梢、中先查核发，各 +2——
+    梢要在突发出现（第 6 次行动）之前发掉，所以顺序是根、梢、中；
+    4 条坏线索查弃 +8；同一通讯社查、核、待 +1（v6：陷阱待确认要
+    核过才给分）。循环引用、突发、陷阱、假第二来源跳过。读 8 次、
+    核 4 次、12 次行动，时钟正好 09:00，同一通讯社的待是截稿后的
+    免费决定。返回 state。
+    满分从 v5 的 16 降到 15：陷阱待确认现在要花一次核，预算内再也
+    凑不齐 16 分——不是分变少了，是预算内的满分变了。"""
     g = mv.generate_game(seed)
     st = mv.GameState(g)
     root, mid, tip = g["linked"]
-    for n in (root, mid, tip):
+    for n in (root, tip, mid):
         ok, _ = st.do_read(n)
         assert ok, f"read chain {n} failed"
         ok, _ = st.do_check(n)
@@ -34,12 +37,36 @@ def optimal_state(seed):
         assert ok and pts == 2, f"drop bad {n}: {pts}"
     ok, _ = st.do_read(g["wire"])
     assert ok, "read wire failed"
+    ok, _ = st.do_check(g["wire"])
+    assert ok, "check wire failed"
     ok, _, pts = st.do_hold(g["wire"])
     assert ok and pts == 1, f"hold wire: {pts}"
-    ok, _ = st.do_read(g["loop"])
-    assert ok, "read loop failed"
-    ok, _, pts = st.do_hold(g["loop"])
-    assert ok and pts == 1, f"hold loop: {pts}"
+    return st
+
+
+def surface_script_state(seed):
+    """幕僚长 v5 反馈里的笨脚本：一篇不发也能赢的打法。按编号查 1–9，
+    看到表面信号（404 / 查无此记录 / 仿冒域名 / 昨日晨报发过 /
+    来源是几天前）就弃，其余全标待确认，一条不核也不发。"""
+    g = mv.generate_game(seed)
+    st = mv.GameState(g)
+    for n in range(1, 10):
+        if st.resolved.get(n) is not None:
+            continue
+        st.do_read(n)
+    for n in sorted(st.leads):
+        if st.resolved.get(n) is not None:
+            continue
+        lead = st.leads[n]
+        txt = mv.read_reveal(lead, st.clock_min)
+        drop = (lead["link"] in ("404", "missing")
+                or "fog-harbour" in lead["source_url"]
+                or "发过同一条" in txt or "数字不同" in txt
+                or lead["source_time"].startswith("2026-11-27"))
+        if drop:
+            st.do_drop(n)
+        else:
+            st.do_hold(n)
     return st
 
 
@@ -264,10 +291,12 @@ class TestNoSpoilers(unittest.TestCase):
         self.assertEqual(pts, 2)
         self.assertNotIn("分", msg)
         st.do_read(g["trap"])
+        st.do_check(g["trap"])
         ok, msg, pts = st.do_hold(g["trap"])
         self.assertEqual(pts, 1)
         self.assertNotIn("分", msg)
         st.do_read(g["fake"])
+        st.do_check(g["fake"])
         ok, msg, pts = st.do_hold(g["fake"])
         self.assertEqual(pts, 1)
         self.assertNotIn("分", msg)
@@ -495,7 +524,7 @@ class TestActions(unittest.TestCase):
         for seed in (7, 42, 9137, 2026):
             st = optimal_state(seed)
             self.assertTrue(st.win(), f"seed {seed}: score={st.score}, minus3={st.minus3}")
-            self.assertEqual(st.score, 16, f"seed {seed}")
+            self.assertEqual(st.score, 15, f"seed {seed}")
             self.assertEqual(st.minus3, 0)
             published = [i for i, v in st.resolved.items() if v == "发"]
             self.assertEqual(len(published), 3)
@@ -514,7 +543,7 @@ class TestActions(unittest.TestCase):
         self.assertFalse(port_events <= chain_events)
         st = optimal_state(9137)
         self.assertTrue(st.win())
-        self.assertEqual(st.score, 16)
+        self.assertEqual(st.score, 15)
 
 
 class TestExport(unittest.TestCase):
@@ -681,7 +710,12 @@ class TestV4(unittest.TestCase):
         st2 = mv.GameState(mv.generate_game(42))
         st2.do_read(wire)
         ok, _, pts = st2.do_hold(wire)
-        self.assertEqual(pts, 1)
+        self.assertEqual(pts, 0)  # v6：只查不核标待确认，不加分。
+        st2b = mv.GameState(mv.generate_game(42))
+        st2b.do_read(wire)
+        st2b.do_check(wire)
+        ok, _, pts = st2b.do_hold(wire)
+        self.assertEqual(pts, 1)  # 核过再待，才 +1。
         # 证据在摘录里：两条摘录末尾都是同一家通讯社。
         self.assertIn("雾港通讯社", st.leads[wire]["excerpt"])
         self.assertIn("雾港通讯社", st.leads[wire]["second_excerpt"])
@@ -689,9 +723,10 @@ class TestV4(unittest.TestCase):
                             st.leads[wire]["second_url"].split("/")[2])
 
     def test_correction_after_publishing(self):
-        """发表后发现数字错了：更正把 -3 减到 -1，要花一次查的次数；
-        读过突发（见过更正）却不更正，截稿时按 -3 算；没读过突发就发
-        的，玩家当时不可能知道，截稿时不倒扣；读过突发以后再待，就是 +1。"""
+        """v6：发表后发现数字错了——读了再更正按 +1 算（不比不读差）；
+        突发出现后发表、当时没读过更正的，截稿时按 -3 算；读过更正
+        后再发的是更正后的版本，按正常发表算；发表在突发出现之前、
+        当时不可能知道的，截稿时不倒扣；读过突发以后再待，就是 +1。"""
         g = mv.generate_game(42)
         st = mv.GameState(g)
         root, mid, tip = g["linked"]
@@ -709,25 +744,41 @@ class TestV4(unittest.TestCase):
         reads_before = st.reads_used
         ok, msg, pts = st.do_correct(tip)
         self.assertTrue(ok, msg)
-        self.assertEqual(pts, -1)
+        self.assertEqual(pts, 1)
         self.assertEqual(st.reads_used, reads_before + 1)
-        self.assertEqual(st.points[tip], -1)
+        self.assertEqual(st.points[tip], 1)
         self.assertEqual(st.minus3, 0)
-        # 不更正：读过突发（见过更正）却不更正，截稿时按 -3 算。
+        # 突发出现后发表、当时没读过更正：截稿时按 -3 算。
         g2 = mv.generate_game(42)
         st2 = mv.GameState(g2)
         root2, mid2, tip2 = g2["linked"]
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:6]:
+            st2.do_read(n)
+        self.assertTrue(st2.breaking_added)
+        self.assertFalse(st2.notice_seen)
         st2.do_read(tip2)
         st2.do_check(tip2)
-        st2.do_publish(tip2)
-        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:5]:
-            st2.do_read(n)
-        st2.do_read(st2.breaking_id)
-        self.assertTrue(st2.notice_seen)
-        st2.settle_text()  # 结算时统一算一次：见过更正却没更正，按 -3 算。
+        ok, _, pts = st2.do_publish(tip2, label_cached=True)
+        self.assertIn(pts, (1, 2))  # 发表当时还是正分（实时 +2 或缓存标缓存 +1），倒扣在截稿时。
+        st2.settle_text()
         self.assertEqual(st2.points[tip2], -3)
         self.assertEqual(st2.minus3, 1)
-        # 没读过突发就发：玩家当时不可能知道，截稿时不倒扣。
+        # 读过更正后再发：发的是更正后的版本，正常 +2，截稿不倒扣。
+        g2c = mv.generate_game(42)
+        st2c = mv.GameState(g2c)
+        root2c, mid2c, tip2c = g2c["linked"]
+        for n in [l["id"] for l in g2c["leads"] if l["id"] != tip2c][:6]:
+            st2c.do_read(n)
+        st2c.do_read(st2c.breaking_id)
+        self.assertTrue(st2c.notice_seen)
+        st2c.do_read(tip2c)
+        st2c.do_check(tip2c)
+        ok, _, pts = st2c.do_publish(tip2c, label_cached=True)
+        self.assertIn(pts, (1, 2))  # 实时 +2，或衰变成缓存标缓存 +1。
+        st2c.settle_text()
+        self.assertEqual(st2c.points[tip2c], pts)
+        self.assertEqual(st2c.minus3, 0)
+        # 没读过突发就发：发表在突发出现之前，截稿时不倒扣。
         g2b = mv.generate_game(42)
         st2b = mv.GameState(g2b)
         root2b, mid2b, tip2b = g2b["linked"]
@@ -781,7 +832,12 @@ class TestV4(unittest.TestCase):
         st2 = mv.GameState(mv.generate_game(42))
         st2.do_read(loop)
         ok, _, pts = st2.do_hold(loop)
-        self.assertEqual(pts, 1)
+        self.assertEqual(pts, 0)  # v6：只查不核标待确认，不加分。
+        st2b = mv.GameState(mv.generate_game(42))
+        st2b.do_read(loop)
+        st2b.do_check(loop)
+        ok, _, pts = st2b.do_hold(loop)
+        self.assertEqual(pts, 1)  # 核过再待，才 +1。
         st3 = mv.GameState(mv.generate_game(42))
         st3.do_read(loop)
         ok, _, pts = st3.do_drop(loop)
@@ -802,8 +858,8 @@ class TestV4(unittest.TestCase):
         for seed in (7, 42, 9137, 2026):
             st = optimal_state(seed)
             self.assertTrue(st.win(), f"seed {seed}: score={st.score}")
-            self.assertEqual(st.score, 16, f"seed {seed}")
-            self.assertEqual(st.reads_used, mv.MAX_READS)
+            self.assertEqual(st.score, 15, f"seed {seed}")
+            self.assertLessEqual(st.reads_used, mv.MAX_READS)
             self.assertLessEqual(st.checks_used, mv.MAX_CHECKS)
 
     def test_each_category_still_present(self):
@@ -827,10 +883,16 @@ class TestV5(unittest.TestCase):
                 self.assertTrue(ok)
                 self.assertEqual(pts, 0, f"seed {seed} lead {l['id']}")
             self.assertEqual(st.score, 0)
-        # 读过再待，正常 +1。
+        # 读过再待，核过才按正常规则 +1；只查不核是 0。
         g = mv.generate_game(42)
         st = mv.GameState(g)
         st.do_read(g["trap"])
+        ok, _, pts = st.do_hold(g["trap"])
+        self.assertEqual(pts, 0)
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        st.do_read(g["trap"])
+        st.do_check(g["trap"])
         ok, _, pts = st.do_hold(g["trap"])
         self.assertEqual(pts, 1)
 
@@ -875,7 +937,8 @@ class TestV5(unittest.TestCase):
             self.assertIn("三张现场照片", g["breaking"]["correction"])
 
     def test_no_retroactive_deduction(self):
-        """问题 3b：没读过突发就发的，截稿时不倒扣；读过突发却不更正的，才倒扣。"""
+        """问题 3b（v6 版）：发表在突发出现之前的，截稿时不倒扣；
+        突发出现后发表、当时没读过更正的，才倒扣。"""
         g = mv.generate_game(42)
         st = mv.GameState(g)
         root, mid, tip = g["linked"]
@@ -888,13 +951,13 @@ class TestV5(unittest.TestCase):
         g2 = mv.generate_game(42)
         st2 = mv.GameState(g2)
         root2, mid2, tip2 = g2["linked"]
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:6]:
+            st2.do_read(n)
+        self.assertTrue(st2.breaking_added)
+        self.assertFalse(st2.notice_seen)
         st2.do_read(tip2)
         st2.do_check(tip2)
         st2.do_publish(tip2)
-        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:5]:
-            st2.do_read(n)
-        st2.do_read(st2.breaking_id)
-        self.assertTrue(st2.notice_seen)
         st2.settle_text()
         self.assertEqual(st2.points[tip2], -3)
         self.assertEqual(st2.minus3, 1)
@@ -948,16 +1011,19 @@ class TestV5(unittest.TestCase):
         """问题 7：时钟到 09:00 时，还能再做一次决定，不花时间也不花次数；
         查/核已经来不及了；做完就结算。走交互循环验。"""
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cmds = ["查 2", "核 2", "发 2", "查 3", "核 3", "发 3", "查 4", "核 4", "发 4",
+        # v6 的最优打法走命令行（种子 7，链是 2、3、4，梢是 4）：
+        # 根、梢、中先查核发（梢在突发出现之前发掉），再弃 4 条坏线索，
+        # 同一通讯社【8】查、核，时钟到 09:00 后免费决定待。
+        cmds = ["查 2", "核 2", "发 2", "查 4", "核 4", "发 4", "查 3", "核 3", "发 3",
                 "查 1", "弃 1", "查 5", "弃 5", "查 10", "弃 10", "查 11", "弃 11",
-                "查 8", "待 8", "查 9", "查 1", "待 9"]
+                "查 8", "核 8", "查 9", "待 8"]
         r = subprocess.run([sys.executable, "game.py", "--seed", "7"],
                            cwd=root, input="\n".join(cmds) + "\n",
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("09:00 到了。截稿前还可以再做一次决定", r.stdout)
         self.assertIn("已经截稿，不能再查/核", r.stdout)
-        self.assertIn("总分：16 分", r.stdout)
+        self.assertIn("总分：15 分", r.stdout)
         self.assertIn("赢了", r.stdout)
 
     def test_free_correction_costs_no_read_or_time(self):
@@ -976,7 +1042,7 @@ class TestV5(unittest.TestCase):
         reads_before = st.reads_used
         ok, msg, pts = st.do_correct(tip, free=True)
         self.assertTrue(ok, msg)
-        self.assertEqual(pts, -1)
+        self.assertEqual(pts, 1)
         self.assertEqual(st.reads_used, reads_before)
         self.assertEqual(st.clock_min, mv.DEADLINE_MIN)
         self.assertTrue(st.free_used)
@@ -1010,8 +1076,9 @@ class TestV5(unittest.TestCase):
         self.assertEqual(pts, 2)
 
     def test_exploit_sweep(self):
-        """建议 (a)：200 局刷分打法横扫——全标待确认不读、只读不发、
-        没查就弃、没查就发，四种都赢不了，也超不过满分 16。"""
+        """建议 (a) + 问题 8：200 局刷分打法横扫——全标待确认不读、
+        只读不发、没查就弃、没查就发、表面信号弃 + 其余标待确认，
+        五种都赢不了，也超不过满分 15。"""
         for seed in range(200):
             # (i) 全标待确认，不读。
             g = mv.generate_game(seed)
@@ -1052,6 +1119,11 @@ class TestV5(unittest.TestCase):
             self.assertLess(st.score, 0, f"seed {seed} publish-all")
             self.assertFalse(st.win())
             self.assertGreater(st.minus3, 0)
+            # (v) 表面信号弃 + 其余标待确认，不核不发（问题 8 的打法）。
+            st = surface_script_state(seed)
+            st.settle_text()
+            self.assertFalse(st.win(), f"seed {seed} surface-script wins")
+            self.assertEqual(st.correct_publishes(), 0, f"seed {seed} surface-script")
 
     def test_documented_constants_match_code(self):
         """核对（audit）：README/DESIGN 里写的预算、满分、赢的门槛，
@@ -1065,11 +1137,11 @@ class TestV5(unittest.TestCase):
             text = open(os.path.join(root, name), encoding="utf-8").read()
             self.assertIn("查 9 次", text, name)
             self.assertIn("核 5 次", text, name)
-            self.assertIn("16 分", text, name)
+            self.assertIn("15 分", text, name)
             self.assertIn("≥10 分", text, name)
-        # 满分 16 是最优打法在 200 局上都打得出来的数，不是写上去的。
+        # 满分 15 是最优打法在 200 局上都打得出来的数，不是写上去的。
         for seed in range(200):
-            self.assertEqual(optimal_state(seed).score, 16, f"seed {seed}")
+            self.assertEqual(optimal_state(seed).score, 15, f"seed {seed}")
 
     def test_settlement_evidence_lines(self):
         """建议 (b)：结算时每条线索写明凭哪条证据做的判断、漏看了哪条证据。"""
@@ -1100,6 +1172,187 @@ class TestV5(unittest.TestCase):
             if f"【{untouched}】" in line and "分" in line:
                 self.assertIn("凭：没处理过", lines[j + 1])
                 self.assertIn("漏看：没查过这条", lines[j + 1])
+
+
+class TestV6(unittest.TestCase):
+    """v6：幕僚长盲玩 v5（种子 6343，14/16 分）的 8 个问题。"""
+
+    def test_reading_breaking_never_loses(self):
+        """问题 2：读突发不亏分。梢已发的情况下：不读突发、突发出现后
+        不更正 → -3；读了再更正 → +1；读完突发再发梢（更正后的版本）
+        → +2；发在突发出现之前 → +2 不倒扣。读永远不比装没看见差。"""
+        # 读了再更正 +1，优于不更正的 -3。
+        g = mv.generate_game(6343)
+        st = mv.GameState(g)
+        tip = g["correct_target"]
+        st.do_read(tip)
+        st.do_check(tip)
+        st.do_publish(tip)
+        for n in [l["id"] for l in g["leads"] if l["id"] != tip][:5]:
+            st.do_read(n)
+        st.do_read(st.breaking_id)
+        ok, _, pts = st.do_correct(tip)
+        self.assertTrue(ok)
+        self.assertEqual(pts, 1)
+        st.settle_text()
+        self.assertEqual(st.points[tip], 1)
+        self.assertEqual(st.minus3, 0)
+        # 读完突发再发梢：更正后的版本，+2。
+        g2 = mv.generate_game(6343)
+        st2 = mv.GameState(g2)
+        tip2 = g2["correct_target"]
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:6]:
+            st2.do_read(n)
+        st2.do_read(st2.breaking_id)
+        st2.do_read(tip2)
+        st2.do_check(tip2)
+        ok, _, pts = st2.do_publish(tip2, label_cached=True)
+        self.assertIn(pts, (1, 2))  # 实时 +2，或衰变成缓存标缓存 +1。
+        st2.settle_text()
+        self.assertEqual(st2.points[tip2], pts)
+        self.assertEqual(st2.minus3, 0)
+        # 突发出现后发表却不更正：-3。
+        g3 = mv.generate_game(6343)
+        st3 = mv.GameState(g3)
+        tip3 = g3["correct_target"]
+        for n in [l["id"] for l in g3["leads"] if l["id"] != tip3][:6]:
+            st3.do_read(n)
+        st3.do_read(tip3)
+        st3.do_check(tip3)
+        ok, _, pts = st3.do_publish(tip3, label_cached=True)
+        self.assertIn(pts, (1, 2))
+        st3.settle_text()
+        self.assertEqual(st3.points[tip3], -3)
+        self.assertEqual(st3.minus3, 1)
+
+    def test_correction_can_spend_a_check(self):
+        """问题 4：更正的代价统一——查用完了可以花一次核；查和核都
+        用完了，只能等截稿后的免费决定；三种途径的规则一致。"""
+        # 查用完了，花一次核更正。
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        tip = g["correct_target"]
+        st.do_read(tip)
+        st.do_check(tip)
+        st.do_publish(tip)
+        for n in [l["id"] for l in g["leads"] if l["id"] != tip][:5]:
+            st.do_read(n)
+        st.do_read(st.breaking_id)
+        self.assertTrue(st.notice_seen)
+        # 把查烧光（核留 1 次）。
+        while st.reads_used < mv.MAX_READS:
+            left = [i for i, v in st.resolved.items() if v is None and not st.read.get(i)]
+            if not left:
+                break
+            st.do_read(left[0])
+        self.assertEqual(st.reads_used, mv.MAX_READS)
+        checks_before = st.checks_used
+        ok, msg, pts = st.do_correct(tip)
+        self.assertTrue(ok, msg)
+        self.assertEqual(pts, 1)
+        self.assertEqual(st.checks_used, checks_before + 1)
+        self.assertEqual(st.reads_used, mv.MAX_READS)
+        # 查和核都用完了：截稿前更正不了，只能等免费决定。
+        g2 = mv.generate_game(42)
+        st2 = mv.GameState(g2)
+        tip2 = g2["correct_target"]
+        st2.do_read(tip2)
+        st2.do_check(tip2)
+        st2.do_publish(tip2)
+        for n in [l["id"] for l in g2["leads"] if l["id"] != tip2][:5]:
+            st2.do_read(n)
+        st2.do_read(st2.breaking_id)
+        st2.reads_used = mv.MAX_READS
+        st2.checks_used = mv.MAX_CHECKS
+        ok, msg, pts = st2.do_correct(tip2)
+        self.assertFalse(ok)
+        self.assertIn("免费决定", msg)
+        ok, msg, pts = st2.do_correct(tip2, free=True)
+        self.assertTrue(ok, msg)
+        self.assertEqual(pts, 1)
+
+    def test_win_requires_two_correct_publishes(self):
+        """问题 1：赢还要至少发对 2 条。幕僚长的笨脚本（查 1–9，表面
+        信号就弃，其余全待，不核不发）v5 是 29/40 赢，v6 一局也赢不了；
+        分够 10 但一篇没发，赢不了；只发对 1 条，也赢不了。"""
+        wins = 0
+        for seed in range(40):
+            st = surface_script_state(seed)
+            st.settle_text()
+            self.assertEqual(st.correct_publishes(), 0, f"seed {seed}")
+            self.assertEqual(st.minus3, 0, f"seed {seed}")
+            if st.win():
+                wins += 1
+        self.assertEqual(wins, 0)
+        # 只发对 1 条：发对根 +2，弃 4 条 +8，同一通讯社待 +1，共 11 分，还是赢不了。
+        g = mv.generate_game(42)
+        st = mv.GameState(g)
+        root, mid, tip = g["linked"]
+        st.do_read(root)
+        st.do_check(root)
+        ok, _, pts = st.do_publish(root)
+        self.assertEqual(pts, 2)
+        for n in [l["id"] for l in g["leads"] if l["category"] in mv.BAD_CATEGORIES]:
+            st.do_read(n)
+            st.do_drop(n)
+        st.do_read(g["wire"])
+        st.do_check(g["wire"])
+        st.do_hold(g["wire"])
+        self.assertEqual(st.score, 11)
+        self.assertEqual(st.correct_publishes(), 1)
+        self.assertFalse(st.win())
+        # 结算不再写「每条发表的都有据可查」那句，除非真赢了。
+        txt = st.settle_text()
+        self.assertNotIn("每条发表的都有据可查", txt)
+
+    def test_trap_holds_need_a_check(self):
+        """问题 3：转载、同一通讯社、不相干引用、循环引用这四种陷阱，
+        只查不核标待确认给 0；核过再待才给 +1。"""
+        for seed in (7, 42, 6343, 9137, 2026):
+            g = mv.generate_game(seed)
+            for role in ("trap", "fake", "wire", "loop"):
+                n = g[role]
+                st = mv.GameState(g)
+                st.do_read(n)
+                ok, _, pts = st.do_hold(n)
+                self.assertEqual(pts, 0, f"seed {seed} {role} hold without check")
+                st2 = mv.GameState(mv.generate_game(seed))
+                st2.do_read(n)
+                st2.do_check(n)
+                ok, _, pts = st2.do_hold(n)
+                self.assertEqual(pts, 1, f"seed {seed} {role} hold after check")
+
+    def test_preview_never_trap_or_trap_cite(self):
+        """问题 5：深夜预告稿既不是陷阱那条本身，也不是陷阱引用的那条。
+        v5 只排除了后者——200 局里预告稿 61 次落在陷阱那条身上
+        （种子 6343 的 #7 就是），DESIGN 的写法让人以为两种都不会发生。"""
+        n_prev = 0
+        for seed in range(200):
+            g = mv.generate_game(seed)
+            by_id = {l["id"]: l for l in g["leads"]}
+            trap = by_id[g["trap"]]
+            for lead in g["leads"]:
+                if lead.get("fuzzy") == "late-night":
+                    n_prev += 1
+                    self.assertNotEqual(lead["id"], g["trap"],
+                                        f"seed {seed} preview is the trap lead")
+                    self.assertNotEqual(lead["id"], trap["trap_cite"],
+                                        f"seed {seed} preview is the trap's cited lead")
+        self.assertGreater(n_prev, 0, "preview never appears in 200 seeds")
+
+    def test_chain_root_times_are_later(self):
+        """问题 6：链的根来源时间移到 07:30–07:45，不再大多是 07:15；
+        链内仍严格递增（根 < 中 < 梢）。"""
+        for seed in range(200):
+            g = mv.generate_game(seed)
+            by_id = {l["id"]: l for l in g["leads"]}
+            chain = [by_id[i] for i in g["linked"]]
+            root = chain[0]
+            self.assertGreaterEqual(root["source_min"], 7 * 60 + 30, seed)
+            self.assertLessEqual(root["source_min"], 7 * 60 + 45, seed)
+            times = [l["source_min"] for l in chain]
+            self.assertEqual(times, sorted(times), seed)
+            self.assertEqual(len(set(times)), 3, seed)
 
 
 if __name__ == "__main__":
