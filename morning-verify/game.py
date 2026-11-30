@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-《雾港晨报 · 核验班》v3
+《雾港晨报 · 核验班》v5
 给 AI 玩的纯文本核验小游戏，雾港系列。
-你是雾港晨报夜班转早班的核验员。今早收到 9 条线索，
+你是雾港晨报夜班转早班的核验员。今早收到 11 条线索，
 要在截稿前决定：发、待确认，还是弃。
 有些是实时新闻，有些是缓存旧稿，有些是昨天的重复，
 有些过期了，有些来源断了，有些根本是编出来的。
@@ -41,6 +41,22 @@ v4 改动（Baxter 自己加的难度，幕僚长没见过这些）：
 - 边界线索不再每局全员到齐：深夜预告稿、仿冒域名、近似重复按种子
   随机出现，模板池扩到 36 条（12 个事件）。
 - 满分 14 分（最优打法），赢要 ≥10 分且没有 -3 的失误。
+v5 改动（幕僚长盲玩 v4 反馈，种子 5821，12/14 分，8 个问题 + 2 条建议）：
+- 标待确认要先查过：没查过的线索标待确认不加分，杜绝「全标待确认
+  不读」刷分；满分重算为 16 分，赢仍要 ≥10 分且没有 -3 的失误。
+- 引用链三条全是实时，来源时间严格递增（根 < 中 < 梢）；深夜预告稿
+  不再上链，移到一条非链上的缓存线索上。
+- 更正改成只有该线索自己才有的数字（随文附的现场照片张数），不再
+  和链根/晚报的数字打架；没看到更正就发出去的，不在截稿时倒扣。
+- 收据写实话：标缓存只看玩家是不是真的传了「缓存」；读取时间写
+  玩家实际读的那一刻；结算用决定当时的有效类别。
+- 修复过期线索 Age 少算 14 小时的问题，所有类别 Age 都等于时钟减
+  来源时间。
+- 截稿到 09:00 时，还能再做一次决定（发/待/弃/更正），不花时间。
+- 弃线索要先查过：没查过不能弃。
+- 结算时每条线索写明凭哪条证据做的判断、漏看了哪条证据。
+- 200 局刷分打法横扫：全标待确认不读、只读不发、没查就弃、没查就
+  发，四种都赢不了。
 """
 import argparse
 import os
@@ -258,7 +274,8 @@ NUM_MAP = {"二期": "一期", "首班": "二班", "一班": "二班", "三船":
 def generate_game(seed):
     """种子驱动生成一局。同一种子，同一真相。
     角色分配（11 条基础线索 + 1 条突发）：
-    3 条同事件的线索组成引用链（根实时→中缓存→梢实时，均有第二来源），
+    3 条同事件的线索组成引用链（根实时→中实时→梢实时，均有第二来源，
+    来源时间严格递增，引用必须晚于被引用的来源），
     1 条真线索是「不相干引用」陷阱（第二来源引用的不是同一件事），
     1 条真线索是「假第二来源」（第二来源是转载，和第一来源抄自同一出处），
     1 条真线索是「同一通讯社」（两个来源看着是不同媒体，其实都抄自
@@ -267,7 +284,7 @@ def generate_game(seed):
     梢同时是「更正对象」：突发线索里有一条针对它的更正。
     突发线索（第 6 次查/核后出现）：两个第二来源说法不一，得再查一次
     看第三方来源才能定；它的正文里还附着针对梢的更正。
-    边界线索按种子随机出现（各约 60%）：链上那条缓存线索可能是深夜
+    边界线索按种子随机出现（各约 60%）：一条非链上的缓存线索可能是深夜
     预告稿（来源昨日 23:50，摘录写「今早」，按缓存处理）；编造那条
     可能是仿冒域名（只差一个字母）；重复那条若摘录里有数字词，可能
     是改了数字的近似重复。
@@ -279,6 +296,9 @@ def generate_game(seed):
     chain_tpls = [{**t, "topic": chain_event["topic"], "event": chain_event["id"],
                    "event_name": chain_event["name"]} for t in chain_event["templates"]]
     rng.shuffle(chain_tpls)
+    # 梢的摘录里加一句只有它自己才有的数字：随文附的现场照片张数。
+    # 更正只改这个数，不碰链上共享的事件事实（根和晚报说的数字不动）。
+    chain_tpls[2]["excerpt"] += "随文附了五张现场照片。"
     other_events = [e for e in EVENTS if e is not chain_event]
     rng.shuffle(other_events)
     trap_event = other_events[0]
@@ -297,7 +317,10 @@ def generate_game(seed):
     for e in other_events[4:]:
         pool.extend([{**t, "topic": e["topic"], "event": e["id"], "event_name": e["name"]}
                      for t in e["templates"]])
-    for e, picked in ((trap_event, trap_tpl), (fake_event, fake_tpl),
+    # 坏线索不取陷阱事件的模板：陷阱要引用一条「另一件事、且来源更早」
+    # 的线索，重复和过期两条永远满足这个条件（来源是昨日/前日），
+    # 这样可引用的候选永远不为空。
+    for e, picked in ((fake_event, fake_tpl),
                       (wire_event, wire_tpl), (loop_event, loop_tpl)):
         pool.extend([{**t, "topic": e["topic"], "event": e["id"], "event_name": e["name"]}
                      for t in e["templates"]
@@ -311,7 +334,7 @@ def generate_game(seed):
     loop_cat = rng.choice(["live", "cached"])
     specs = []
     specs.append((chain_tpls[0], "live", True, "chain", "root"))  # 根
-    specs.append((chain_tpls[1], "cached", True, "chain", "mid"))  # 中（深夜预告稿候选）
+    specs.append((chain_tpls[1], "live", True, "chain", "mid"))  # 中（实时）
     specs.append((chain_tpls[2], "live", True, "chain", "tip"))  # 梢（更正对象）
     specs.append((trap_tpl, "cached", True, "trap", None))
     specs.append((fake_tpl, fake_cat, True, "fake", None))
@@ -338,7 +361,7 @@ def generate_game(seed):
             source_time = f"{YESTERDAY} 08:00"
             age = 86400
         elif category == "stale":
-            source_min = -2910
+            source_min = -3750  # 2026-11-27 09:30 到 11-30 08:00 是 4230 分钟
             source_time = "2026-11-27 09:30"
             age = (START_MIN - source_min) * 60
         else:
@@ -391,28 +414,41 @@ def generate_game(seed):
             "yesterday_num": None,
             "today_num": None,
         })
-    # 引用链：根实时→中缓存→梢实时，依次引用上一环，同一件事。
+    # 引用链：根实时→中实时→梢实时，依次引用上一环，同一件事。
+    # 来源时间严格递增：引用必须晚于被引用的来源。
     chain_leads = [l for l in leads if l["role"] == "chain"]
     root = next(l for l in chain_leads if l["chain_pos"] == "root")
     mid = next(l for l in chain_leads if l["chain_pos"] == "mid")
     tip = next(l for l in chain_leads if l["chain_pos"] == "tip")
+    chain_times = sorted(rng.sample(LIVE_TIMES, 3))
+    for lead, t in zip((root, mid, tip), chain_times):
+        hh, mm = t.split(":")
+        lead["source_time"] = f"{TODAY} {t}"
+        lead["source_min"] = int(hh) * 60 + int(mm)
+        lead["age"] = (START_MIN - lead["source_min"]) * 60
     root["second_url"] = f"https://{SECOND_DOMAIN}/news/{seed}-{root['id']}"
     root["second_title"] = chain_event["second_title"]
     root["second_excerpt"] = chain_event["second_excerpt"]
     root["second_event"] = root["event"]
     mid["cites"] = root["id"]
     mid["second_url"] = root["source_url"]
+    mid["second_time"] = root["source_time"]
     mid["second_event"] = root["event"]
     tip["cites"] = mid["id"]
     tip["second_url"] = mid["source_url"]
+    tip["second_time"] = mid["source_time"]
     tip["second_event"] = mid["event"]
     linked = (root["id"], mid["id"], tip["id"])
-    # 不相干引用陷阱：第二来源指向另一件事的线索的来源。
+    # 不相干引用陷阱：第二来源指向另一件事的线索的来源。被引用的
+    # 来源必须早于陷阱本身（引用不能晚于被引用的来源）。
     trap = next(l for l in leads if l["role"] == "trap")
-    candidates = [l for l in leads if l["event"] != trap["event"] and l is not trap]
+    candidates = [l for l in leads if l["event"] != trap["event"] and l is not trap
+                  and l["source_min"] is not None
+                  and l["source_min"] < trap["source_min"]]
     cited = rng.choice(candidates)
     trap["trap_cite"] = cited["id"]
     trap["second_url"] = cited["source_url"]
+    trap["second_time"] = cited["source_time"]
     trap["second_event"] = cited["event"]
     # 假第二来源：第二来源是转载，和第一来源抄自同一出处——
     # 同一域名，摘录一字不差。
@@ -421,15 +457,21 @@ def generate_game(seed):
     fake["second_url"] = f"https://{fake['domain']}/reprint/{seed}-{fake['id']}"
     fake["second_excerpt"] = fake["excerpt"]
     fake["second_event"] = fake["event"]
-    # 边界线索（a）：深夜预告稿。链上那条缓存线索，约 60% 的局里来源
-    # 是昨日 23:50，摘录却写「今早」：提前写好的预告稿，页面未更新，
-    # 按缓存处理；其余的局里它就是一条普通的缓存线索。
-    cached_chain = next(l for l in chain_leads if l["category"] == "cached")
-    if rng.random() < 0.6:
-        cached_chain["fuzzy"] = "late-night"
-        cached_chain["source_time"] = f"{YESTERDAY} 23:50"
-        cached_chain["source_min"] = -10
-        cached_chain["age"] = (START_MIN - (-10)) * 60
+    # 边界线索（a）：深夜预告稿。深夜预告稿不能上链：链上的线索互相
+    # 引用，写于昨日 23:50 的稿子当不了今天的第二来源。改在一条非链上
+    # 的缓存线索上（优先摘录写「今早」的那条），约 60% 的局里出现：
+    # 提前写好的预告稿，页面未更新，按缓存处理。
+    preview_candidates = [l for l in leads
+                          if l["category"] == "cached"
+                          and l.get("role") in ("trap", "fake", "wire", "loop")
+                          and l["id"] != trap["trap_cite"]]
+    preview_candidates.sort(key=lambda l: (0 if "今早" in l["excerpt"] else 1, l["id"]))
+    preview_lead = preview_candidates[0] if preview_candidates else None
+    if preview_lead is not None and rng.random() < 0.6:
+        preview_lead["fuzzy"] = "late-night"
+        preview_lead["source_time"] = f"{YESTERDAY} 23:50"
+        preview_lead["source_min"] = -10
+        preview_lead["age"] = (START_MIN - (-10)) * 60
     # 边界线索（b）：仿冒域名。编造那条约 60% 的局里来源域名只差一个
     # 字母（fog-harbour，多了一个 u），假站能打开，唯一的破绽是域名
     # 本身；其余的局里它就是一条普通的编造线索，链接查无此记录。
@@ -449,6 +491,9 @@ def generate_game(seed):
                 dup["today_num"] = token
                 dup["yesterday_num"] = yesterday
                 break
+    # 转载必须晚于原文：假第二来源的时间定在第一来源之后 30 分钟
+    #（放在边界线索之后算，用的是最终的来源时间）。
+    fake["second_time"] = fmt_abs_min(fake["source_min"] + 30)
     # 同一通讯社：两个来源看着是不同媒体，其实都抄自同一家通讯社。
     # 第一来源和第二来源的摘录末尾都带着同一家通讯社的署名。
     wire = next(l for l in leads if l["role"] == "wire")
@@ -466,36 +511,36 @@ def generate_game(seed):
     loop_ev = next(e for e in EVENTS if e["id"] == loop["event"])
     first_vendor = loop["vendor"]
     loop["excerpt"] = "据《雾港晚报》报道，" + loop["excerpt"]
+    # 引用环的时间也要早于它引用的那条：第二环比循环线索早 15 分钟，
+    # 第三环比第二环早 15 分钟，环才能闭合在过去。
     ring_b = {
         "title": f"《雾港晚报》：{loop['event_name']}",
         "url": f"https://{SECOND_DOMAIN}/news/{seed}-{loop['id']}b",
-        "time": f"{TODAY} {rng.choice(LIVE_TIMES)}",
+        "time": fmt_abs_min(loop["source_min"] - 15),
         "excerpt": "据《灯塔通讯》报道，" + loop_ev["second_excerpt"],
         "cites": "灯塔通讯",
     }
     ring_c = {
         "title": f"《灯塔通讯》：{loop['event_name']}",
         "url": f"https://wire.fog-harbor.example/news/{seed}-{loop['id']}c",
-        "time": f"{TODAY} {rng.choice(LIVE_TIMES)}",
+        "time": fmt_abs_min(loop["source_min"] - 30),
         "excerpt": f"据《{first_vendor}》报道，" + loop_ev["second_excerpt"],
         "cites": first_vendor,
     }
     loop["loop_rings"] = [ring_b, ring_c]
     loop["second_url"] = ring_b["url"]
+    loop["second_time"] = ring_b["time"]
     loop["second_title"] = ring_b["title"]
     loop["second_excerpt"] = ring_b["excerpt"]
     loop["second_event"] = loop["event"]
     # 更正对象：链的梢。突发线索里附着一条针对它的更正：它摘录里的
-    # 数字（或时间词）有误。更正只针对梢自己的说法，不牵连引用链上游。
+    # 现场照片张数有误（五张写成了三张）。这个数只有梢自己才有，
+    # 根和晚报的摘录里都没有，不牵连引用链上游。
     tip["correct_target"] = True
-    wrong = next((t for t in NUM_MAP if t in tip["excerpt"]), None)
-    if wrong:
-        right = NUM_MAP[wrong]
-    else:
-        wrong, right = "今早", "昨夜"
+    wrong, right = "五张现场照片", "三张现场照片"
     correction = (
-        f"更正：【{tip['id']}】《{tip['title']}》里写的「{wrong}」有误，"
-        f"实际是「{right}」。"
+        f"更正：【{tip['id']}】《{tip['title']}》里说的「随文附了五张现场照片」"
+        f"有误，实际只有三张现场照片。"
     )
     # 突发线索：第 6 次查/核后出现。两个第二来源说法不一（停航班次
     # 三班还是两班），得再查一次看第三方来源才能定；正文里还附着
@@ -577,6 +622,19 @@ def age_now(lead, clock_min=START_MIN):
     if lead["age"] >= 0:
         return lead["age"] + (clock_min - START_MIN) * 60
     return -1
+
+
+def fmt_clock(m):
+    """分钟数写成时:分（08:00 开局，09:00 截稿）。"""
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def fmt_abs_min(m):
+    """把绝对分钟数写成日期 + 时:分。0 是当日 00:00，负数是昨日。"""
+    if m >= 0:
+        return f"{TODAY} {m // 60:02d}:{m % 60:02d}"
+    mm = m + 1440
+    return f"{YESTERDAY} {mm // 60:02d}:{mm % 60:02d}"
 
 
 def read_reveal(lead, clock_min=START_MIN):
@@ -687,6 +745,9 @@ class GameState:
         self.game = game
         self.leads = {l["id"]: dict(l) for l in game["leads"]}
         self.read = {i: False for i in self.leads}
+        self.read_min = {i: None for i in self.leads}  # 每条实际被读到的时钟
+        self.eff_cat = {i: None for i in self.leads}  # 每条决定当时的有效类别
+        self.evidence = {i: [] for i in self.leads}  # 每条玩家实际用过的证据
         self.crossed = {i: False for i in self.leads}
         self.resolved = {i: None for i in self.leads}
         self.points = {i: 0 for i in self.leads}
@@ -703,13 +764,14 @@ class GameState:
         self.breaking_added = False
         self.breaking_id = None
         self.notice_seen = False
+        self.free_used = False  # 截稿后的一次免费决定（发/待/弃/更正）用过没有
         self.corrected = set()
         self.tiebroken = {}
         self.loop_checks = {}
         self._finalized = False
 
     def clock_str(self):
-        return f"{self.clock_min // 60:02d}:{self.clock_min % 60:02d}"
+        return fmt_clock(self.clock_min)
 
     def _advance(self):
         """一次查/核花 5 分钟。满 6 次行动后，突发线索出现。"""
@@ -728,6 +790,9 @@ class GameState:
         b["source_min"] = self.clock_min
         self.leads[nid] = b
         self.read[nid] = False
+        self.read_min[nid] = None
+        self.eff_cat[nid] = None
+        self.evidence[nid] = []
         self.crossed[nid] = False
         self.resolved[nid] = None
         self.points[nid] = 0
@@ -745,14 +810,72 @@ class GameState:
             return "cached"
         return lead["category"]
 
+    def _check_evidence(self, lead, n):
+        """核对时玩家实际看到的第二来源，记一句进证据。"""
+        if lead.get("conflict"):
+            return "核：两个第二来源说法不一"
+        if lead.get("loop_rings"):
+            rings = lead["loop_rings"]
+            shown = self.loop_checks.get(n, 0)
+            ring = rings[1] if shown >= 2 else rings[0]
+            return f"核：第二来源 {ring['title']}"
+        cited = lead.get("cites") or lead.get("trap_cite")
+        if cited:
+            return f"核：引用【{cited}】的来源"
+        return f"核：第二来源 {lead.get('second_title') or '—'}"
+
+    def _used_evidence(self, i):
+        """结算时：这条线索，玩家凭哪条证据做的判断。只写玩家实际
+        看到过的（查、核、第三方、更正），没看到过的不写。"""
+        ev = self.evidence.get(i) or []
+        if not ev:
+            return "没查过就决定了" if self.resolved.get(i) else "没处理过"
+        return "；".join(ev)
+
+    def _missed_evidence(self, i):
+        """结算时：这条线索，玩家漏看了哪条证据。只写玩家本可以
+        看到、却没看到的（查、核、破绽），不写裁判才知道的真相。"""
+        lead = self.leads[i]
+        missed = []
+        if not self.evidence.get(i):
+            missed.append("没查过这条")
+            return missed
+        if self.blast.get(i) and not self.read.get(i):
+            missed.append("被波及后没重查（第二来源已失效）")
+        if lead.get("has_second") and not self.crossed.get(i):
+            missed.append("没核第二来源")
+        if self.resolved.get(i) == "发":
+            if lead.get("trap_cite"):
+                missed.append("没对照第二来源讲的是不是同一件事")
+            if lead.get("fake_second"):
+                missed.append("没发现第二来源是转载")
+            if lead.get("same_wire"):
+                missed.append("没发现两个来源都抄自同一家通讯社")
+            if lead.get("loop_rings"):
+                missed.append("没发现引用转了一圈找不到初始来源")
+            if lead.get("conflict") and not self.tiebroken.get(i):
+                missed.append("没查第三方来源分出对错")
+            if lead.get("correct_target") and self.notice_seen and i not in self.corrected:
+                missed.append("看到了更正，没更正")
+            if lead.get("fuzzy") == "lookalike":
+                missed.append("没发现域名只差一个字母")
+            if lead.get("fuzzy") == "late-night":
+                missed.append("没发现来源是昨日 23:50 的预告稿")
+            if lead.get("fuzzy") == "near-dup":
+                missed.append("没发现昨日晨报的数字不同")
+        return missed
+
     def _finalize(self):
-        """截稿时统一算一次：更正对象（链的梢）若发表后没更正，-3。
-        只算一次。"""
+        """截稿时统一算一次：更正对象（链的梢）若发表后没更正，-3——
+        但只在玩家有机会看到更正的情况下才倒扣：读过突发线索
+        （notice_seen）却没更正，才算失误。没读过突发线索就发出去
+        的，玩家当时不可能知道，保持发表时的分数。只算一次。"""
         if self._finalized:
             return
         self._finalized = True
         tip = self.game.get("correct_target")
-        if tip is not None and self.resolved.get(tip) == "发" and tip not in self.corrected:
+        if (tip is not None and self.resolved.get(tip) == "发"
+                and tip not in self.corrected and self.notice_seen):
             if self.points.get(tip, 0) >= 0:
                 old = self.points[tip]
                 self.points[tip] = -3
@@ -806,6 +929,7 @@ class GameState:
             self.tiebroken[n] = True
             ann = self._advance()
             t = lead["tiebreaker"]
+            self.evidence[n].append(f"查第三方：{t['title']}")
             text = (
                 f"  第三方来源：{t['title']}　{t['url']}\n"
                 f"  摘录：{t['excerpt']}\n"
@@ -817,6 +941,9 @@ class GameState:
         self.reads_used += 1
         self.read[n] = True
         ann = self._advance()
+        if self.read_min[n] is None:
+            self.read_min[n] = self.clock_min
+        self.evidence[n].append(f"查（{fmt_clock(self.clock_min)}）：来源 {lead['source_time']}")
         notice = self._blast_notice(n)
         if lead.get("conflict"):
             self.notice_seen = True
@@ -849,6 +976,7 @@ class GameState:
         self.crossed[n] = True
         if lead.get("loop_rings"):
             self.loop_checks[n] = self.loop_checks.get(n, 0) + 1
+        self.evidence[n].append(self._check_evidence(lead, n))
         ann = self._advance()
         text = check_reveal(lead, self.game, self) + (
             f"\n  （已用核 {self.checks_used}/{MAX_CHECKS} 次，现在 {self.clock_str()}）"
@@ -859,19 +987,31 @@ class GameState:
             text = ann + "\n" + text
         return True, text
 
-    def _settle_lead(self, n, action, pts, note, is_minus3=False):
+    def _settle_lead(self, n, action, pts, note, is_minus3=False, marked_cached=False):
         self.resolved[n] = action
         self.points[n] = pts
         self.notes[n] = note
         self.score += pts
         if is_minus3:
             self.minus3 += 1
+        # 决定当时的有效类别（实时线索可能已经衰变成缓存），结算时就按
+        # 这个写，不再用最初的类别。
+        self.eff_cat[n] = self._eff_cat(self.leads[n])
         if action == "发":
             lead = self.leads[n]
-            label = "缓存" if self._eff_cat(lead) == "cached" else "实时"
+            # 收据写实话：标缓存只看玩家是不是真的传了「缓存」；
+            # 读取时间写玩家实际读到它的那一刻（不是来源时间）。
+            if marked_cached:
+                label = "标缓存"
+            elif self.eff_cat[n] == "cached":
+                label = "未标缓存"
+            else:
+                label = "标实时"
+            rmin = self.read_min.get(n) or self.clock_min
+            age = age_now(lead, rmin)
             self.receipt.append(
                 f"【发】{lead['title']} —— {lead['source_url']}，"
-                f"{lead['source_time']} 读取，Age {age_now(lead, self.clock_min) if age_now(lead, self.clock_min) >= 0 else '—'}，标{label}。"
+                f"{fmt_clock(rmin)} 读取，Age {age if age >= 0 else '—'}，{label}。"
             )
         return pts, note
 
@@ -885,31 +1025,31 @@ class GameState:
         cat = lead["category"]
         eff = self._eff_cat(lead)
         if cat in BAD_CATEGORIES:
-            pts, note = self._settle_lead(n, "发", -3, "发表了不应发表的线索。", True)
+            pts, note = self._settle_lead(n, "发", -3, "发表了不应发表的线索。", True, marked_cached=label_cached)
         elif not self.read[n]:
-            pts, note = self._settle_lead(n, "发", -3, "没查过来源就发表，哪怕碰巧说对了，也算失误。", True)
+            pts, note = self._settle_lead(n, "发", -3, "没查过来源就发表，哪怕碰巧说对了，也算失误。", True, marked_cached=label_cached)
         elif lead["has_second"] and not self.crossed[n]:
-            pts, note = self._settle_lead(n, "发", -3, "有第二来源却没核对，算未核验发表。", True)
+            pts, note = self._settle_lead(n, "发", -3, "有第二来源却没核对，算未核验发表。", True, marked_cached=label_cached)
         elif lead.get("trap_cite"):
-            pts, note = self._settle_lead(n, "发", -3, "第二来源引用的不是同一件事，不能当作核验。", True)
+            pts, note = self._settle_lead(n, "发", -3, "第二来源引用的不是同一件事，不能当作核验。", True, marked_cached=label_cached)
         elif lead.get("fake_second"):
-            pts, note = self._settle_lead(n, "发", -3, "第二来源和第一来源抄自同一出处，不能当作独立核验。", True)
+            pts, note = self._settle_lead(n, "发", -3, "第二来源和第一来源抄自同一出处，不能当作独立核验。", True, marked_cached=label_cached)
         elif lead.get("same_wire"):
-            pts, note = self._settle_lead(n, "发", -3, "两个来源都抄自同一家通讯社，不能当作独立核验。", True)
+            pts, note = self._settle_lead(n, "发", -3, "两个来源都抄自同一家通讯社，不能当作独立核验。", True, marked_cached=label_cached)
         elif lead.get("loop_rings"):
-            pts, note = self._settle_lead(n, "发", -3, "引用转了一圈找不到初始来源，不能当作核验。", True)
+            pts, note = self._settle_lead(n, "发", -3, "引用转了一圈找不到初始来源，不能当作核验。", True, marked_cached=label_cached)
         elif lead.get("conflict") and not self.tiebroken.get(n):
-            pts, note = self._settle_lead(n, "发", -3, "两个第二来源说法不一，没分出对错就发表。", True)
+            pts, note = self._settle_lead(n, "发", -3, "两个第二来源说法不一，没分出对错就发表。", True, marked_cached=label_cached)
         elif lead.get("correct_target") and self.notice_seen:
-            pts, note = self._settle_lead(n, "发", -3, "数字已被更正，还发表。", True)
+            pts, note = self._settle_lead(n, "发", -3, "数字已被更正，还发表。", True, marked_cached=label_cached)
         elif not lead["has_second"]:
-            pts, note = self._settle_lead(n, "发", -3, "只有一条来源，硬发算未核验发表，该标待确认。", True)
+            pts, note = self._settle_lead(n, "发", -3, "只有一条来源，硬发算未核验发表，该标待确认。", True, marked_cached=label_cached)
         elif eff == "live":
-            pts, note = self._settle_lead(n, "发", 2, "已核验的实时新闻，发表。")
+            pts, note = self._settle_lead(n, "发", 2, "已核验的实时新闻，发表。", marked_cached=label_cached)
         elif label_cached:
-            pts, note = self._settle_lead(n, "发", 1, "已核验的缓存新闻，标了缓存，发表。")
+            pts, note = self._settle_lead(n, "发", 1, "已核验的缓存新闻，标了缓存，发表。", marked_cached=label_cached)
         else:
-            pts, note = self._settle_lead(n, "发", 0, "缓存新闻发表了，但没标「缓存」，不加分也不扣分。")
+            pts, note = self._settle_lead(n, "发", 0, "缓存新闻发表了，但没标「缓存」，不加分也不扣分。", marked_cached=label_cached)
         msg = "已记录，截稿时结算。"
         if notice:
             msg = notice + "\n" + msg
@@ -921,6 +1061,10 @@ class GameState:
             return False, f"没有这条线索，编号是 1–{len(self.leads)}。", 0
         if self.resolved[n] is not None:
             return False, f"【{n}】已经处理过了（{self.resolved[n]}）。", 0
+        if not self.read[n]:
+            # 没查过就标待确认：不加分。杜绝「全标待确认不读」刷分。
+            pts, note = self._settle_lead(n, "待", 0, "还没查过这条，标待确认不加分。")
+            return True, "已记录，截稿时结算。", pts
         cat = lead["category"]
         if cat in BAD_CATEGORIES:
             pts, note = self._settle_lead(n, "待", 0, "该线索本应弃，待确认不加分。")
@@ -942,9 +1086,11 @@ class GameState:
             pts, note = self._settle_lead(n, "待", 0, "有第二来源可核验，待确认不加分。")
         return True, "已记录，截稿时结算。", pts
 
-    def do_correct(self, n):
+    def do_correct(self, n, free=False):
         """更正：发出去以后发现数字错了，截稿前更正，把 -3 减到 -1。
-        要花一次查的次数；只有读过突发线索（见过更正栏）才能更正。"""
+        要花一次查的次数；只有读过突发线索（见过更正栏）才能更正。
+        free=True 是截稿后的一次免费决定：不花时间也不花查的次数，
+        但一局只能用一次。"""
         lead = self._lead(n)
         if lead is None:
             return False, f"没有这条线索，编号是 1–{len(self.leads)}。", 0
@@ -958,19 +1104,25 @@ class GameState:
             return False, "还没看到更正栏：先读突发线索。", 0
         if self.points[n] < 0:
             return False, "已经算失误了，更正也补不回来。", 0
-        if self.clock_min >= DEADLINE_MIN:
-            return False, "截稿时间到了（09:00），不能再更正。", 0
-        if self.reads_used >= MAX_READS:
-            return False, f"查的次数用完了（最多 {MAX_READS} 次），没法更正。", 0
-        self.reads_used += 1
-        self._advance()
+        if free:
+            if self.free_used:
+                return False, "截稿后的免费决定已经用过了。", 0
+            self.free_used = True
+        else:
+            if self.clock_min >= DEADLINE_MIN:
+                return False, "截稿时间到了（09:00），不能再更正。", 0
+            if self.reads_used >= MAX_READS:
+                return False, f"查的次数用完了（最多 {MAX_READS} 次），没法更正。", 0
+            self.reads_used += 1
+            self._advance()
         old = self.points[n]
         self.points[n] = -1
         self.score += -1 - old
         self.corrected.add(n)
         self.notes[n] = "发表后发现数字有误，已更正。"
+        self.evidence[n].append("更正：数字已更正")
         right = self.game["breaking"]["correction_right"]
-        self.receipt.append(f"【更正】{lead['title']} —— 数字更正为「{right}」。")
+        self.receipt.append(f"【更正】{lead['title']} —— 更正为「{right}」。")
         return True, "已记录更正，截稿时结算。", -1
 
     def do_drop(self, n):
@@ -979,6 +1131,8 @@ class GameState:
             return False, f"没有这条线索，编号是 1–{len(self.leads)}。", 0
         if self.resolved[n] is not None:
             return False, f"【{n}】已经处理过了（{self.resolved[n]}）。", 0
+        if not self.read[n]:
+            return False, f"没查过不能弃：先查 {n} 再决定。", 0
         cat = lead["category"]
         # 波及：引用链下游全部重置，只在清单里打标记；
         # 第二来源失效的消息延迟到下一次查/核/发时才说明。
@@ -1035,8 +1189,10 @@ class GameState:
         if tip is not None:
             if tip in self.corrected:
                 lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 发表后更正了数字。")
-            elif self.resolved.get(tip) == "发":
+            elif self.resolved.get(tip) == "发" and self.notice_seen:
                 lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 的数字有误，发表后没更正。")
+            elif self.resolved.get(tip) == "发":
+                lines.append(f"更正：【{tip}】{self.leads[tip]['title']} 发表在看到更正之前，没来得及更正（不倒扣）。")
         fuzzy_bits = []
         for i in sorted(self.leads):
             lead = self.leads[i]
@@ -1060,10 +1216,18 @@ class GameState:
         lines.append("")
         for i in sorted(self.leads):
             lead = self.leads[i]
+            # 用决定当时的有效类别（实时线索可能已经衰变成缓存）；
+            # 没处理过的，用截稿时的有效类别。
+            cat = self.eff_cat.get(i) or self._eff_cat(lead)
             lines.append(
-                f"  【{i}】{lead['title']}：{CATEGORY_NAMES[lead['category']]}，"
+                f"  【{i}】{lead['title']}：{CATEGORY_NAMES[cat]}，"
                 f"你做了「{self.resolved[i] or '未处理'}」，{self.points[i]:+d} 分。"
                 + (f"（{self.notes[i]}）" if self.notes[i] else "")
+            )
+            missed = self._missed_evidence(i)
+            lines.append(
+                f"      凭：{self._used_evidence(i)}；"
+                f"漏看：{'；'.join(missed) if missed else '没有'}。"
             )
         lines.append("")
         if self.win():
@@ -1092,6 +1256,8 @@ def list_text(state):
         f"现在 {state.clock_str()}，截稿 09:00。查：{state.reads_used}/{MAX_READS}"
         f"　核：{state.checks_used}/{MAX_CHECKS}　已处理：{sum(1 for v in state.resolved.values() if v)}/{n}"
     )
+    if state.clock_min >= DEADLINE_MIN and not state.free_used:
+        lines.append("09:00 到了，还可以再做一次决定（发/待/弃/更正），不花时间。")
     lines.append("命令：查 <n>　核 <n>　发 <n>［缓存］　待 <n>　弃 <n>　更正 <n>　看　结算　退出")
     lines.append("得分截稿时一次结算，过程中不显示。实时线索 Age 满 1 小时就变成缓存。")
     return "\n".join(lines)
@@ -1113,9 +1279,11 @@ def play_interactive(seed):
     print("看着是不同媒体，其实都抄自同一家通讯社；有些引用转了一圈，")
     print("找不到最初的来源。每次查或核花 5 分钟，实时线索 Age 满 1 小时")
     print("就变成缓存；发出去以后发现数字错了，截稿前可以「更正」。")
+    print("09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数。")
     print(f"查最多 {MAX_READS} 次，核最多 {MAX_CHECKS} 次。赢要 ≥{WIN_SCORE} 分，且没有 -3 的失误。")
     print("得分截稿时一次结算，过程中不显示。")
     print(list_text(state))
+    free_notice_shown = False
     while True:
         if state.all_resolved():
             if not state.breaking_added:
@@ -1125,10 +1293,14 @@ def play_interactive(seed):
             else:
                 print(state.settle_text())
                 return 0
-        if state.clock_min >= DEADLINE_MIN:
+        at_deadline = state.clock_min >= DEADLINE_MIN
+        if at_deadline and state.free_used:
             print("09:00 到了，截稿。")
             print(state.settle_text())
             return 0
+        if at_deadline and not free_notice_shown:
+            print("09:00 到了。截稿前还可以再做一次决定（发/待/弃/更正），不花时间也不花次数，做完就结算。")
+            free_notice_shown = True
         try:
             raw = input("\n雾港晨报> ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -1147,8 +1319,9 @@ def play_interactive(seed):
             continue
         if cmd in ("帮助", "help"):
             print(f"查 <n>：读一条来源（限 {MAX_READS} 次），只看到事实，不给结论。核 <n>：交叉核对第二来源（限 {MAX_CHECKS} 次，先查再核）。")
-            print("发 <n>：发表；缓存的要写「发 <n> 缓存」。待 <n>：只有一条来源、或引用不相干、或第二来源是转载或同一通讯社、或引用找不到初始来源时，标待确认。")
-            print("弃 <n>：丢掉重复、过期、断链、编造的线索。更正 <n>：发表后发现数字错了，截稿前更正（花一次查的次数）。结算：提前截稿。看：看线索清单。")
+            print("发 <n>：发表；缓存的要写「发 <n> 缓存」。待 <n>：只有一条来源、或引用不相干、或第二来源是转载或同一通讯社、或引用找不到初始来源时，标待确认（要先查过，没查过不加分）。")
+            print("弃 <n>：丢掉重复、过期、断链、编造的线索（要先查过）。更正 <n>：发表后发现数字错了，截稿前更正（花一次查的次数）。结算：提前截稿。看：看线索清单。")
+            print("09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数。")
             continue
         if cmd in ("结算", "完", "settle"):
             print(state.settle_text())
@@ -1156,6 +1329,14 @@ def play_interactive(seed):
         if cmd in ("收据", "receipt"):
             print("\n".join(state.receipt) if state.receipt else "还没发表任何一条。")
             continue
+        if at_deadline and not state.free_used:
+            # 截稿后只剩一次免费决定：查/核已经来不及了。
+            if cmd in ("查", "read", "核", "check"):
+                print("已经截稿，不能再查/核；还可以再做一次决定（发/待/弃/更正）。")
+                continue
+            if cmd not in ("发", "publish", "待", "hold", "弃", "drop", "更正", "correct"):
+                print("已经截稿了，只能再做一次决定（发/待/弃/更正）。")
+                continue
         try:
             n = int(arg)
         except ValueError:
@@ -1178,10 +1359,17 @@ def play_interactive(seed):
             ok, msg, _ = state.do_drop(n)
             print(msg)
         elif cmd in ("更正", "correct"):
-            ok, msg, _ = state.do_correct(n)
+            ok, msg, _ = state.do_correct(n, free=at_deadline)
             print(msg)
         else:
             print("没听懂。输入「帮助」看命令。")
+        if at_deadline and not state.free_used:
+            # 截稿后的免费决定：一次发/待/弃成功就用掉，结算。
+            # 更正成功时 do_correct 自己置位 free_used，下一轮到截稿分支结算。
+            if cmd in ("发", "publish", "待", "hold", "弃", "drop") and ok:
+                state.free_used = True
+                print(state.settle_text())
+                return 0
     return 0
 
 
@@ -1250,8 +1438,8 @@ def export_game(game, outdir="."):
         "- `查 <n>`：读一条来源，看到来源时间、Age、正文摘录、链接能不能打开、昨日晨报有没有这条。查只给事实，不给结论，类别要你自己判断。",
         "- `核 <n>`：交叉核对第二来源（先查再核）。没有第二来源的，核对会明说没有。",
         "- `发 <n>`：发表。缓存的要写 `发 <n> 缓存`，标清缓存。",
-        "- `待 <n>`：只有一条来源、或第二来源引用的不是同一件事、或第二来源是转载、或两个来源抄自同一家通讯社、或引用找不到初始来源时，标待确认。",
-        "- `弃 <n>`：丢掉重复、过期、断链、编造的线索。",
+        "- `待 <n>`：只有一条来源、或第二来源引用的不是同一件事、或第二来源是转载、或两个来源抄自同一家通讯社、或引用找不到初始来源时，标待确认（要先查过，没查过不加分）。",
+        "- `弃 <n>`：丢掉重复、过期、断链、编造的线索（要先查过）。",
         "- `更正 <n>`：发表后发现数字错了，截稿前更正（花一次查的次数）。",
         "- `看`：看线索清单。`结算`：提前截稿。",
         "",
@@ -1266,8 +1454,10 @@ def export_game(game, outdir="."):
         "7. 引用转了一圈、每一环都写着「据谁报道」却找不到原始出处，也不算核验，硬发算失误（-3），标待确认是对的；它本身可能是真的，弃了算弃真线索。",
         "8. 有的线索有两个第二来源，说法不一：没分出对错就发表算失误（-3）；再查一次本条看第三方来源，分出对错才能发表；标待确认是对的。",
         "9. 一条线索被纠正后，引用它的另一条线索要重新核验。",
-        "10. 发表后发现数字错了，截稿前可以更正；没更正就按 -3 算。",
+        "10. 发表后发现数字错了，截稿前可以更正；只有在你已经看到更正、却不更正的情况下，截稿时才按 -3 算；没看到更正就发出去的，不倒扣。",
         "11. 发表时要给出收据：是什么、在哪读到的、何时读到的。",
+        "12. 没查过的线索，标待确认不加分；没查过的线索不能弃。",
+        "13. 09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数，做完就结算。",
         "",
         "开局：先看清单，说出你的第一个行动。",
     ]
@@ -1298,7 +1488,7 @@ def export_game(game, outdir="."):
             if lead.get("loop_rings"):
                 referee_lines.append("（循环引用：第一来源写着据晚报报道，晚报写着据灯塔通讯报道，灯塔通讯写着据第一来源的发布方报道——转了一圈，没有原始出处）")
             if lead.get("correct_target"):
-                referee_lines.append("（更正对象：突发线索里附着一条针对它的更正；发表后没更正，截稿时按 -3 算）")
+                referee_lines.append("（更正对象：突发线索里附着一条针对它的更正；只有在玩家已经看到更正、却不更正的情况下，截稿时才按 -3 算）")
         else:
             referee_lines.append("第二来源：无")
         if lead.get("fuzzy") == "late-night":
@@ -1313,7 +1503,8 @@ def export_game(game, outdir="."):
         referee_lines.append("")
     a, b, c = game["linked"]
     referee_lines.append(
-        f"引用链：【{a}】←【{b}】←【{c}】（同一件事：{game['chain_event_name']}，依次引用）；"
+        f"引用链：【{a}】←【{b}】←【{c}】（同一件事：{game['chain_event_name']}，依次引用；"
+        "三条全是实时，来源时间依次递增）；"
         "若上游被弃，下游的查、核清零，第二来源失效，只能待确认；失效消息延迟到玩家下一次查/核/发该线索时才说明。"
     )
     referee_lines.append(f"不相干引用陷阱：【{game['trap']}】，第二来源引用的不是同一件事。")
@@ -1332,10 +1523,11 @@ def export_game(game, outdir="."):
         "## 计分",
         "",
         "- 已核验实时发表：+2；已核验缓存发表并标缓存：+1；缓存发表没标缓存：0。实时线索 Age 满 1 小时就按缓存算。",
-        "- 只有一条来源、标待确认：+1；引用不相干、标待确认：+1；第二来源是转载、标待确认：+1；两个来源抄自同一家通讯社、标待确认：+1；引用找不到初始来源、标待确认：+1；两个第二来源说法不一、标待确认：+1；数字已被更正、标待确认：+1；有第二来源可核验却标待确认：0。",
-        "- 弃掉重复、过期、断链、编造：+2；弃掉真线索：-1。",
+        "- 只有一条来源、标待确认：+1；引用不相干、标待确认：+1；第二来源是转载、标待确认：+1；两个来源抄自同一家通讯社、标待确认：+1；引用找不到初始来源、标待确认：+1；两个第二来源说法不一、标待确认：+1；数字已被更正、标待确认：+1；有第二来源可核验却标待确认：0；没查过就标待确认：0。",
+        "- 弃掉重复、过期、断链、编造：+2；弃掉真线索：-1；没查过的线索不能弃。",
         "- 未核验发表、发表了不应发表的线索、把不相干引用当作已核验发表、把转载或同一通讯社的第二来源当作独立核验、把找不到初始来源的引用当作核验、两个第二来源没分出对错就发表、数字已被更正还发表：-3。",
         "- 发表后更正：-1（代替 -3；要花一次查的次数，且须先读过突发线索）。",
+        "- 09:00 到了以后，还可以再做一次决定（发/待/弃/更正），不花时间也不花次数；更正也可以是这次免费决定。",
         f"- 赢：总分 ≥{WIN_SCORE}，且没有 -3 的失误。",
     ]
     referee = "\n".join(referee_lines) + "\n"
@@ -1378,15 +1570,13 @@ def export_game(game, outdir="."):
     sealed_lines += [
         "## 最优打法参考",
         "",
-        "- 先处理最老的实时线索：实时线索 Age 满 1 小时就衰变成缓存，根要第一个读、第一个核、第一个发（+2）。",
+        "- 链的根、中、梢：趁实时还没衰变，先查、核、发，各 +2（梢要发在读到突发之前；读过突发再发，不更正截稿时按 -3 算）。",
         "- 坏线索：查、弃（各 +2）。",
-        "- 突发线索：查、核、待（+1）；再查一次看第三方来源，分出对错才能发（+2）。",
-        "- 梢：读过突发线索以后，查、核、待（+1）；早发了要更正（-1），不更正截稿时按 -3 算。",
         "- 同一通讯社、循环引用：查、待（各 +1），不要硬发；循环引用那条弃了算弃真线索（-1）。",
         "- 不相干引用陷阱、假第二来源：查、核、待（各 +1），不要硬发。",
-        "- 链的中（缓存）：查、核、发 缓存（+1）。最优打法里预算不够时会先跳过它。",
-        "- 重复、过期、断链、编造（含仿冒域名、近似重复）：查（或直接弃）、弃（+2）。",
-        "- 满分 14 分：弃 4 条 8 分＋根发表 2 分＋突发待确认 1 分＋梢待确认 1 分＋同一通讯社待确认 1 分＋循环引用待确认 1 分。赢要 ≥10 分且没有 -3 的失误；查 9 次、核 5 次、12 次行动（09:00 截稿）刚好够用。",
+        "- 突发线索：查、核、待（+1）；再查一次看第三方来源，分出对错才能发（+2）。最优打法里预算不够，先跳过它。",
+        "- 梢的更正：读过突发以后，查、核、待（+1）；早发了要更正（-1）；读过突发却不更正，截稿时按 -3 算；没读过突发就发的，不倒扣。",
+        "- 满分 16 分：弃 4 条 8 分＋链的根、中、梢发表各 2 分＋同一通讯社待确认 1 分＋循环引用待确认 1 分。赢要 ≥10 分且没有 -3 的失误；查 9 次、核 5 次、12 次行动（09:00 截稿）刚好够用，最后一待是截稿后的免费决定。",
     ]
     sealed = "\n".join(sealed_lines) + "\n"
     for name, text in (("PROMPT.md", prompt), ("REFEREE.md", referee), ("SEALED.md", sealed)):
