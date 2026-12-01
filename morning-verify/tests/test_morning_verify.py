@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for 《雾港晨报 · 核验班》v7."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1507,26 +1508,17 @@ class TestV71(unittest.TestCase):
     """v7.1（真正定版）：幕僚长盲玩 v7（种子 8264、3157，两局 14/15 分）
     剩下的 2 处不影响计分的小瑕疵。"""
 
-    def test_breaking_second_sources_after_breaking(self):
-        """问题 1：突发两个第二来源的时间要在突发出现（08:30）之后，
-        且来源一早于来源二；不再是事情发生之前就写好的报道。"""
+    def test_breaking_second_times_unresolved_at_build(self):
+        """v7.2：突发两个第二来源的时间生成时不定死，等核的那一刻
+        才按当时钟点抽——v7.1 生成时抽死（08:35–08:55），08:40 去核
+        会拿到署着 08:55 的来源，等于来自未来。"""
         for seed in range(200):
             g = mv.generate_game(seed)
             b = g["breaking"]
-            t_a = b["second_a"]["time"].split(" ")[1]
-            t_b = b["second_b"]["time"].split(" ")[1]
-            self.assertGreater(t_a, "08:30",
-                               f"seed {seed} second_a {t_a} 早于突发")
-            self.assertGreater(t_b, "08:30",
-                               f"seed {seed} second_b {t_b} 早于突发")
-            self.assertLess(t_a, t_b,
-                            f"seed {seed} second_a {t_a} 不早于 second_b {t_b}")
-        # 种子 8264、3157 的原案：原来是 07:25 / 07:52 和 07:25 / 07:35。
-        for seed in (8264, 3157):
-            g = mv.generate_game(seed)
-            b = g["breaking"]
-            self.assertGreater(b["second_a"]["time"].split(" ")[1], "08:30")
-            self.assertGreater(b["second_b"]["time"].split(" ")[1], "08:30")
+            self.assertIsNone(b["second_a"]["time"],
+                              f"seed {seed} second_a 生成时就定了时间")
+            self.assertIsNone(b["second_b"]["time"],
+                              f"seed {seed} second_b 生成时就定了时间")
 
     def test_citation_prompt_does_not_promise_cited_time(self):
         """问题 2：核引用时的提示不再写「对照两条的标题、时间、摘录」——
@@ -1543,6 +1535,99 @@ class TestV71(unittest.TestCase):
         text = mv.check_reveal(
             next(l for l in g["leads"] if l["id"] == 3), g)
         self.assertIn("对照两条的标题、摘录", text)
+
+
+def breaking_check_state(seed, extra_reads=()):
+    """把一局推到突发出现，读突发、核突发。extra_reads 是核之前先
+    多读的线索编号（用来把核推迟到更晚的时钟）。返回 (state, 核的文本)。"""
+    g = mv.generate_game(seed)
+    st = mv.GameState(g)
+    for n in range(1, 7):
+        ok, _ = st.do_read(n)
+        assert ok, f"seed {seed}: 读 {n} 失败"
+    assert st.breaking_added, f"seed {seed}: 6 次查后突发没出现"
+    for n in extra_reads:
+        ok, _ = st.do_read(n)
+        assert ok, f"seed {seed}: 读 {n} 失败"
+    bid = st.breaking_id
+    ok, _ = st.do_read(bid)
+    assert ok, f"seed {seed}: 读突发失败"
+    ok, text = st.do_check(bid)
+    assert ok, f"seed {seed}: 核突发失败"
+    return st, text
+
+
+class TestV72(unittest.TestCase):
+    """v7.2：守夜 100 种子复测发现的 bug——突发一出现立刻核，90 局
+    拿到署着未来的第二来源时间（08:40 去核，来源署 08:55）。
+    修法：时间不再生成时定死，核的那一刻按当时钟点在 08:30 到核查
+    时钟之间抽，绝不能晚于核查时钟。计分不动。"""
+
+    def _times_from_check(self, st, text):
+        """从核的文本和线索里取两个第二来源时间，以及核查时钟。"""
+        clock = mv.fmt_clock(st.clock_min)
+        shown = re.findall(r"（\d{4}-\d{2}-\d{2} (\d{2}:\d{2})）", text)
+        self.assertEqual(len(shown), 2, f"核的文本里没找到两个来源时间：{text}")
+        b = st.leads[st.breaking_id]
+        stored = [b["second_a"]["time"].split(" ")[1],
+                  b["second_b"]["time"].split(" ")[1]]
+        self.assertEqual(shown, stored, "核显示的时间和线索里存的不一致")
+        return clock, stored
+
+    def test_breaking_second_times_never_after_check_clock(self):
+        """突发一出现立刻核（最早 08:40）：两个第二来源时间都在
+        08:30 到核查时钟之间，来源一早于来源二，永不来自未来。"""
+        for seed in range(200):
+            st, text = breaking_check_state(seed)
+            clock, (t_a, t_b) = self._times_from_check(st, text)
+            self.assertEqual(clock, "08:40", f"seed {seed} 核查时钟不是 08:40")
+            self.assertGreaterEqual(t_a, "08:30",
+                                   f"seed {seed} second_a {t_a} 早于突发")
+            self.assertGreaterEqual(t_b, "08:30",
+                                   f"seed {seed} second_b {t_b} 早于突发")
+            self.assertLessEqual(t_a, clock,
+                                 f"seed {seed} second_a {t_a} 晚于核查时钟 {clock}")
+            self.assertLessEqual(t_b, clock,
+                                 f"seed {seed} second_b {t_b} 晚于核查时钟 {clock}")
+            self.assertLess(t_a, t_b,
+                            f"seed {seed} second_a {t_a} 不早于 second_b {t_b}")
+
+    def test_breaking_second_times_late_check(self):
+        """晚些时刻核也一样：先多读两条再核突发（核查时钟 08:50），
+        两个第二来源时间仍在 08:30 到 08:50 之间。"""
+        for seed in range(200):
+            st, text = breaking_check_state(seed, extra_reads=(7, 8))
+            clock, (t_a, t_b) = self._times_from_check(st, text)
+            self.assertEqual(clock, "08:50", f"seed {seed} 核查时钟不是 08:50")
+            self.assertGreaterEqual(t_a, "08:30")
+            self.assertGreaterEqual(t_b, "08:30")
+            self.assertLessEqual(t_a, clock,
+                                 f"seed {seed} second_a {t_a} 晚于核查时钟 {clock}")
+            self.assertLessEqual(t_b, clock,
+                                 f"seed {seed} second_b {t_b} 晚于核查时钟 {clock}")
+            self.assertLess(t_a, t_b)
+
+    def test_breaking_second_times_stable_on_recheck(self):
+        """同一局里只定一次：再核一次突发，看到的是同一对时间。"""
+        for seed in range(50):
+            st, text = breaking_check_state(seed)
+            _, first = self._times_from_check(st, text)
+            ok, text2 = st.do_check(st.breaking_id)
+            self.assertTrue(ok, f"seed {seed}: 再核突发失败")
+            _, second = self._times_from_check(st, text2)
+            self.assertEqual(first, second,
+                             f"seed {seed} 再核时间变了：{first} -> {second}")
+
+    def test_breaking_second_times_deterministic(self):
+        """同一局同一时刻核，结果可复现：两个全新对局走同一串行动，
+        突发两个第二来源的时间相同。"""
+        for seed in range(50):
+            _, text1 = breaking_check_state(seed)
+            _, text2 = breaking_check_state(seed)
+            self.assertEqual(
+                re.findall(r"（\d{4}-\d{2}-\d{2} (\d{2}:\d{2})）", text1),
+                re.findall(r"（\d{4}-\d{2}-\d{2} (\d{2}:\d{2})）", text2),
+                f"seed {seed} 同一打法两次核出的时间不同")
 
 
 if __name__ == "__main__":
