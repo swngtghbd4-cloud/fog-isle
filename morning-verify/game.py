@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-《雾港晨报 · 核验班》v7.1
+《雾港晨报 · 核验班》v7.2
 给 AI 玩的纯文本核验小游戏，雾港系列。
 你是雾港晨报夜班转早班的核验员。今早收到 11 条线索，
 要在截稿前决定：发、待确认，还是弃。
@@ -93,6 +93,15 @@ v7.1 改动（真正定版。幕僚长盲玩 v7 反馈，种子 8264 和 3157，
   来源一早于来源二），不再是事情发生之前就写好的报道。
 - 核引用时的提示不再写「对照两条的标题、时间、摘录」——v7 起被引用那条
   的来源时间就不显示了，提示只写标题和摘录。
+- 计分、满分、赢的条件都不变，仍是满分 15、赢要 ≥10 分、没有 -3、发对 2 条。
+v7.2 改动（守夜 100 种子复测 v7.1 发现的 bug，突发一出现立刻核，
+90 局拿到署着未来的第二来源时间）：
+- 突发两个第二来源的时间不再生成时定死：生成时是空的，核的那一刻
+  才按当时钟点抽——从 08:30 到核查时钟之间按 5 分钟一格抽两个不重
+  的时间，来源一早于来源二，绝不能晚于核查时钟；同一局里只定一次，
+  再核看到的是同一对时间；用（种子，核查时钟）做随机种子，同一局
+  同一时刻核，结果可复现。v7.1 生成时抽死 08:35–08:55，08:40 去核
+  会拿到署着 08:55 的来源，等于来自未来。
 - 计分、满分、赢的条件都不变，仍是满分 15、赢要 ≥10 分、没有 -3、发对 2 条。
 """
 import argparse
@@ -308,9 +317,11 @@ LIVE_TIMES = ["07:15", "07:25", "07:35", "07:45", "07:52"]
 # 是链。链的时间仍从这里抽 3 个排好序（根 < 中 < 梢），不碰 LIVE_TIMES。
 CHAIN_TIMES = ["07:30", "07:35", "07:40", "07:45"]
 # 突发线索的两个第二来源：突发本身 08:30 才出现，报道它的来源只能
-# 在那之后（08:35–08:55），不能从 LIVE_TIMES 里抽，否则就成了
-# 事情发生之前就写好的报道。
-BREAKING_SECOND_TIMES = ["08:35", "08:40", "08:45", "08:50", "08:55"]
+# 在那之后、且不能晚于核查时的时钟——v7.1 生成时从 08:35–08:55 里抽，
+# 08:40 去核却拿到署着 08:55 的来源，等于来自未来（100 局里 90 局）。
+# v7.2：生成时不定死时间，核的那一刻才按当时钟点抽
+# （见 resolve_breaking_second_times）。突发出现的时钟：
+BREAKING_MIN = START_MIN + BREAKING_AFTER_ACTIONS * MIN_PER_ACTION  # 08:30
 CACHED_TIMES = ["18:40", "19:05", "17:55"]
 # 近似重复：摘录里的数字词（这条）→ 昨日晨报里的数字（昨日）。
 NUM_MAP = {"二期": "一期", "首班": "二班", "一班": "二班", "三船": "两船", "三天": "两天",
@@ -595,9 +606,11 @@ def generate_game(seed):
     # 三班还是两班），得再查一次看第三方来源才能定；正文里还附着
     # 上面那条针对梢的更正。
     correct_side = rng.choice(["a", "b"])
-    # 两个第二来源的时间：突发 08:30 才出现，报道它只能在那之后，
-    # 各抽一个不重的时间，来源一早于来源二。
-    t_a, t_b = sorted(rng.sample(BREAKING_SECOND_TIMES, 2))
+    # 两个第二来源的时间：v7.2 起生成时不定死——核的那一刻才按当时
+    # 钟点抽（见 resolve_breaking_second_times），从 08:30 到核查时钟
+    # 之间按 5 分钟一格抽两个不重的时间，来源一早于来源二。生成时抽
+    # 死（v7.1 的 08:35–08:55）会在 08:40 去核时拿出署着 08:55 的
+    # 来源，等于来自未来。
     tie_excerpt = (
         "守塔人现场看到：两班渡轮停在码头，没动。"
         if correct_side == "b" else
@@ -640,13 +653,13 @@ def generate_game(seed):
         "second_a": {
             "title": "《雾港晚报》：三班渡轮停航",
             "url": f"https://{SECOND_DOMAIN}/news/{seed}-breaking-a",
-            "time": f"{TODAY} {t_a}",
+            "time": None,  # v7.2：核时才定（resolve_breaking_second_times）
             "excerpt": "码头大雾，三班渡轮停航，旅客滞留。",
         },
         "second_b": {
             "title": "《晨报社快讯》：两班渡轮停航",
             "url": f"https://morning.fog-harbor.example/news/{seed}-breaking-b",
-            "time": f"{TODAY} {t_b}",
+            "time": None,  # v7.2：核时才定（resolve_breaking_second_times）
             "excerpt": "码头大雾，两班渡轮停航，旅客滞留。",
         },
         "tiebreaker": {
@@ -724,6 +737,28 @@ def read_reveal(lead, clock_min=START_MIN):
     if lead.get("conflict"):
         lines.append(f"  更正栏：{lead['correction']}")
     return "\n".join(lines)
+
+
+def resolve_breaking_second_times(lead, seed, clock_min):
+    """v7.2：突发两个第二来源的时间在核的那一刻才定。
+    从突发出现（08:30）到核查时钟之间，按 5 分钟一格抽两个不重的
+    时间，来源一早于来源二，绝不能晚于核查时的时钟。生成时定死
+    （v7.1）会在 08:40 去核时拿出署着 08:55 的来源，等于来自未来。
+    同一局里只定一次：再核看到的是同一对时间，不会变。
+    用 (种子, 核查时钟) 做随机种子，同一局同一时刻核，结果可复现。
+    clock_min 是核这次行动花完 5 分钟之后的时钟——do_check 里
+    _advance() 之后才调这里，所以最早的一次核是 08:40，至少有
+    08:30 / 08:35 / 08:40 三格可抽。"""
+    a = lead.get("second_a") or {}
+    b = lead.get("second_b") or {}
+    if a.get("time") and b.get("time"):
+        return
+    hi = max(clock_min, BREAKING_MIN + MIN_PER_ACTION)
+    slots = list(range(BREAKING_MIN, hi + 1, MIN_PER_ACTION))
+    t_a, t_b = sorted(
+        random.Random(f"breaking:{seed}:{clock_min}").sample(slots, 2))
+    a["time"] = f"{TODAY} {fmt_clock(t_a)}"
+    b["time"] = f"{TODAY} {fmt_clock(t_b)}"
 
 
 def check_reveal(lead, game, state=None):
@@ -1051,6 +1086,10 @@ class GameState:
             self.loop_checks[n] = self.loop_checks.get(n, 0) + 1
         self.evidence[n].append(self._check_evidence(lead, n))
         ann = self._advance()
+        if lead.get("conflict"):
+            # v7.2：突发第二来源的时间在核的这一刻才按当时钟点定，
+            # 绝不能晚于核查时钟（生成时定死会在 08:40 核出 08:55 的来源）。
+            resolve_breaking_second_times(lead, self.game["seed"], self.clock_min)
         text = check_reveal(lead, self.game, self) + (
             f"\n  （已用核 {self.checks_used}/{MAX_CHECKS} 次，现在 {self.clock_str()}）"
         )
